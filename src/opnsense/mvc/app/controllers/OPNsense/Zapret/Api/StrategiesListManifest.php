@@ -24,7 +24,8 @@ final class StrategiesListManifest
      * @param array $submitted Same allowlisted model POST as Apply.
      */
     public static function validate(
-        $raw, array $saved, array $submitted, bool $foundUploaded
+        $raw, array $saved, array $submitted, bool $foundUploaded,
+        bool $requireFreshConfig = false
     ): void {
         if ($raw === null) {
             // The original original-FD9/Telegram/found-intent gates remain in
@@ -114,7 +115,9 @@ final class StrategiesListManifest
         }
         // Only a true source edit needs this additional entire-Config stale
         // check. Unchanged WAN-only/non-list forms keep their old behavior.
-        if ($changedAny && !hash_equals(
+        // Preview omits unchanged manual bytes too, but must describe the
+        // exact displayed generation, not silently preview newer saved data.
+        if (($changedAny || $requireFreshConfig) && !hash_equals(
             VoiceSettingsSnapshot::digest($saved), $payload['config_revision']
         )) {
             throw new \InvalidArgumentException('Strategies source Config changed; reload');

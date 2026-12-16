@@ -359,6 +359,206 @@ class MinuteIngressContract(unittest.TestCase):
             output.getvalue())
         self.assertNotIn(private, output.getvalue())
 
+    def test_cold_acked_terminal_does_not_enter_p1_or_create_queue_lock(self):
+        from types import SimpleNamespace
+        from auto_detect_owner import LearningGenerationProof
+        from auto_detect_learning_retirement import LearningRetirementRefused
+        generation = 'a' * 32
+        proof = LearningGenerationProof(
+            OwnerToken(4242, 'Sun Nov 15 08:00:00 2026', '/tmp/dvtws2'),
+            generation, generation, 'b' * 64, 'c' * 64, 'd' * 64,
+            ((3, 'youtube', str(minute.QUEUE_ROOT /
+                    ('learning-' + generation + '-3.txt'))),))
+        folder = self.active / generation
+        folder.mkdir()
+        for case in ('new-acked', 'unsealed', 'unacked-source', 'old-intent',
+                     'terminal-only', 'missing-lock'):
+            with self.subTest(case=case):
+                intent = folder / 'learning-retirement' / 'intent.json'
+                if case == 'old-intent':
+                    intent.parent.mkdir(exist_ok=True)
+                    intent.write_text('{}')
+                elif intent.exists():
+                    intent.unlink()
+                lock_info = SimpleNamespace(st_mode=stat.S_IFREG | 0o600,
+                                            st_uid=0, st_gid=0, st_nlink=1)
+                with patch.object(minute.sys, 'platform', 'freebsd15'), \
+                     patch.object(minute.os, 'geteuid', return_value=0), \
+                     patch.object(minute, 'require_lifecycle_lock'), \
+                     patch.object(minute, '_entry_present', return_value=True), \
+                     patch.object(minute, '_secure_bytes', return_value=b'{"schema":3}'), \
+                     patch('pwd.getpwnam', return_value=SimpleNamespace(pw_gid=65534)), \
+                     patch('auto_detect_owner.attest_learning_stopped_generation', return_value=proof), \
+                     patch.object(minute, 'DurableInbox') as queue, \
+                     patch.object(minute, 'EpochReceipts') as receipts, \
+                     patch.object(Path, 'lstat', side_effect=FileNotFoundError if case == 'missing-lock' else None,
+                                  return_value=lock_info), \
+                     patch('auto_detect_learning_retirement._tip') as tip, \
+                     patch('auto_detect_learning_retirement.retired_learning_stopped') as terminal, \
+                     patch.object(minute, 'run_native_original_v2_cycle_once') as p1, \
+                     redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()):
+                    receipts.return_value._generation.return_value = folder
+                    if case == 'unsealed':
+                        tip.side_effect = LearningRetirementRefused('stopped_learning_unacknowledged_source')
+                    if case == 'unacked-source':
+                        terminal.side_effect = LearningRetirementRefused('stopped_learning_terminal_bytes_not_acked')
+                    terminal.return_value = True
+                    rc = minute.native_retire_once(terminal_only=True,
+                                                   acked_terminal=case != 'terminal-only')
+                    self.assertEqual(rc, 0 if case in ('new-acked', 'old-intent') else 69)
+                    self.assertEqual(output.getvalue(), 'auto-detect-retire=idle\n' if rc == 0 else '')
+                    p1.assert_not_called()
+                    if case == 'missing-lock':
+                        queue.return_value.exclusive.assert_not_called()
+                    else:
+                        queue.return_value.exclusive.assert_called_once_with(existing_only=True)
+                    self.assertEqual(tip.call_count, int(case in ('new-acked', 'unsealed', 'unacked-source')))
+                    if tip.called:
+                        self.assertIs(tip.call_args.kwargs['repair'], False)
+                    self.assertEqual(terminal.call_count, int(case in ('new-acked', 'old-intent', 'unacked-source')))
+                    if terminal.called:
+                        self.assertIs(terminal.call_args.kwargs['repair'], True)
+
+    def test_retired_running_auto_activation_uses_original_pinned_projection(self):
+        from contextlib import ExitStack
+        from types import SimpleNamespace
+        from auto_detect_owner import RetiredRunningAutoScope
+        from shared_apply_operation import _running_auto_retired_projection
+        generation = 'a' * 32
+        ready, tree = 'b' * 64, 'c' * 64
+        idle = ((1, 2, 0, 'd' * 64), (1, 3, 0, 'd' * 64))
+        record = {"phase": "activating", "running_auto_origin": {
+            "rebuilt": {}, "retired_ready_sha256": ready,
+            "retired_tree_sha256": tree, "idle_producer": [list(row) for row in idle]}}
+        scope = RetiredRunningAutoScope(generation, 'f' * 64, True)
+        proof = SimpleNamespace(generation=generation, owner=object())
+        self.assertTrue(_running_auto_retired_projection(record))
+        for case in ("ok", "tree", "idle", "ready", "terminal", "scope"):
+            with self.subTest(case=case), ExitStack() as stack:
+                for target, kwargs in (
+                    ("auto_detect_minute.sys.platform", {"new": "freebsd15"}),
+                    ("auto_detect_minute.os.geteuid", {"return_value": 0}),
+                    ("auto_detect_minute.require_lifecycle_lock", {}),
+                    ("auto_detect_minute._entry_present", {"return_value": True}),
+                    ("auto_detect_minute._secure_bytes", {"return_value": b'{"schema":3}'}),
+                    ("pwd.getpwnam", {"return_value": SimpleNamespace(pw_gid=65534)}),
+                    ("shared_apply_operation.SharedApplyOperation", {}),
+                    ("auto_detect_owner.RetiredRunningAutoScope.from_record", {"return_value": scope}),
+                    ("auto_detect_owner.RetiredRunningAutoScope.require_empty_ipfw", {"return_value": proof}),
+                    ("auto_detect_owner.RetiredRunningAutoScope.read_record", {"return_value": record}),
+                    ("auto_detect_owner.attest_retiring_learning_predecessor", {"side_effect": AssertionError("ordinary owner")}),
+                    ("neutral_schema3_previous_physical._full_prior_tree", {"side_effect": AssertionError("ordinary tree")}),
+                    ("neutral_schema3_previous_physical._recovery_prior_tree", {"return_value": tree}),
+                    ("neutral_schema3_quiescent_preimage._retired_ready_digest", {"return_value": ready if case != "ready" else '0' * 64}),
+                    ("neutral_schema3_quiescent_preimage._verify_retired_history", {}),
+                    ("neutral_schema3_quiescent_preimage._verify_idle_producer", {"return_value": idle if case != "idle" else ()}),
+                    ("auto_detect_minute.DurableInbox", {}),
+                    ("auto_detect_minute.EpochReceipts", {}),
+                    ("auto_detect_learning_retirement.retired_learning_stopped", {"return_value": case != "terminal"}),
+                ):
+                    mock = stack.enter_context(patch(target, **kwargs))
+                    if target.endswith("SharedApplyOperation"):
+                        mock.return_value.read.return_value = record
+                    elif target.endswith("from_record") and case == "scope":
+                        mock.side_effect = RuntimeError("scope")
+                    elif target.endswith("_recovery_prior_tree") and case == "tree":
+                        mock.side_effect = RuntimeError("tree")
+                    elif target.endswith("DurableInbox"):
+                        queue = mock
+                    elif target.endswith("retired_learning_stopped"):
+                        terminal = mock
+                    elif target.endswith("from_record"):
+                        admit = mock
+                output = stack.enter_context(redirect_stdout(io.StringIO()))
+                stack.enter_context(redirect_stderr(io.StringIO()))
+                self.assertEqual(minute.native_retired_ready(queue_fd=3), 0 if case == "ok" else 69)
+                self.assertEqual(output.getvalue(), "auto-detect-retire=ready\n" if case == "ok" else "")
+                if case != "scope":
+                    queue.return_value.inherited_exclusive.assert_called_once_with(3)
+                    queue.return_value.exclusive.assert_not_called()
+                if case == "ok":
+                    terminal.assert_called_once()
+                    self.assertIs(terminal.call_args.kwargs["repair"], False)
+                    admit.assert_called_once_with(record, activating=True)
+
+    def test_pending_auto_retirement_reuses_p1_then_terminal_archive_and_ready(self):
+        from types import SimpleNamespace
+        from auto_detect_owner import LearningGenerationProof, PendingAutoLearningScope
+        from auto_detect_fd import probe_stopped_learning_pending_fd
+        generation = 'a' * 32
+        scope = PendingAutoLearningScope(generation, 'f' * 64)
+        proof = LearningGenerationProof(
+            OwnerToken(4242, 'Sun Nov 15 08:00:00 2026', '/tmp/dvtws2'),
+            generation, generation, 'b' * 64, 'c' * 64, 'd' * 64,
+            ((3, 'youtube', str(minute.QUEUE_ROOT /
+                    ('learning-' + generation + '-3.txt'))),))
+        folder = self.active / generation
+        folder.mkdir()
+        intent = folder / 'learning-retirement' / 'intent.json'
+        lock_info = SimpleNamespace(st_mode=stat.S_IFREG | 0o600,
+                                    st_uid=0, st_gid=0, st_nlink=1)
+        for case in ('processed', 'idle', 'recover', 'ready', 'not-ready',
+                     'projection-refused', 'wrong-schema', 'wrong-scope',
+                     'inherited-ready', 'ipfw-refused'):
+            with self.subTest(case=case):
+                if case == 'recover':
+                    intent.parent.mkdir(exist_ok=True)
+                    intent.write_text('{}')
+                elif intent.exists():
+                    intent.unlink()
+                with patch.object(minute.sys, 'platform', 'freebsd15'), \
+                     patch.object(minute.os, 'geteuid', return_value=0), \
+                     patch.object(minute, 'require_lifecycle_lock'), \
+                     patch.object(minute, '_entry_present', return_value=True), \
+                     patch.object(minute, '_secure_bytes', return_value=b'{"schema":2}' if case == 'wrong-schema' else b'{"schema":3}'), \
+                     patch('pwd.getpwnam', return_value=SimpleNamespace(pw_gid=65534)), \
+                     patch.object(PendingAutoLearningScope, 'require_empty_ipfw', return_value=proof) as attest, \
+                     patch('auto_detect_owner.attest_learning_stopped_generation', side_effect=AssertionError('ordinary stopped')) as ordinary, \
+                     patch('auto_detect_owner.attest_retiring_learning_predecessor', side_effect=AssertionError('ordinary retired')), \
+                     patch.object(minute, 'DurableInbox') as queue, \
+                     patch.object(minute, 'EpochReceipts') as receipts, \
+                     patch.object(Path, 'lstat', return_value=lock_info), \
+                     patch('auto_detect_learning_retirement.retired_learning_stopped', return_value=case != 'not-ready') as terminal, \
+                     patch('shared_apply_operation._native_bound_terminal_acked_tree', return_value='e'*64) as projection, \
+                     patch.object(minute, 'run_native_original_v2_cycle_once', return_value=case == 'processed') as p1, \
+                     redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()):
+                    receipts.return_value._generation.return_value = folder
+                    if case == 'ipfw-refused':
+                        attest.side_effect = RuntimeError('IPFW not empty')
+                    if case == 'projection-refused':
+                        projection.side_effect = RuntimeError('tree mismatch')
+                    if case in ('ready', 'not-ready', 'projection-refused', 'inherited-ready'):
+                        rc = minute.native_retired_ready(
+                            _pending_auto_scope=scope, queue_fd=3 if case == 'inherited-ready' else None)
+                    else:
+                        rc = minute.native_retire_once(
+                            _pending_auto_scope=object() if case == 'wrong-scope' else scope)
+                    expected = {'processed':'processed', 'idle':'idle', 'recover':'idle', 'ready':'ready'}
+                    self.assertEqual(rc, 0 if case in expected else 69)
+                    self.assertEqual(output.getvalue(),
+                        'auto-detect-retire='+expected[case]+'\n' if case in expected else '')
+                    ordinary.assert_not_called()
+                    if case in ('processed', 'idle'):
+                        p1.assert_called_once_with(learning=True, stopped_learning=True,
+                                                   _pending_auto_scope=scope)
+                    else:
+                        p1.assert_not_called()
+                    if case in ('idle', 'recover', 'ready', 'not-ready', 'projection-refused'):
+                        terminal.assert_called_once()
+                        self.assertEqual(terminal.call_args.kwargs['repair'],
+                                         case in ('idle', 'recover'))
+                        if case in ('idle', 'recover'):
+                            inspect = terminal.call_args.kwargs['inspect']
+                            self.assertIs(inspect.func, probe_stopped_learning_pending_fd)
+                            self.assertIs(inspect.keywords['_pending_auto_scope'], scope)
+                    else:
+                        terminal.assert_not_called()
+                    if case in ('ready', 'projection-refused'):
+                        projection.assert_called_once()
+                        self.assertIs(projection.call_args.kwargs['_pending_auto_scope'], scope)
+                    else:
+                        projection.assert_not_called()
+
     def test_native_entry_refuses_foreign_platform_and_cli_args(self):
         self.assertEqual(native_minute_once(['arbitrary']), 64)
         if sys.platform.startswith('freebsd') and os.geteuid() == 0:

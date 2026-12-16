@@ -2,14 +2,38 @@
 
 This is the mandatory repository bootstrap. It is a map to current authority, not an additional rule book.
 
+## Execution priorities — owner approved 12 December 2026
+
+1. Deliver the observable functional result, not a count of internal operations (`DEV-007`, `DEV-062`, `CHAT-003`).
+2. One functional block, one current integration branch, one PR into `main`; advance the same PR at coherent Source-qualified checkpoints (`GH-010`, `GH-064`).
+3. Finish the current dependent work before adding new prerequisites; keep related edits local until a coherent candidate is ready (`DEV-007`, `GH-066`).
+4. Dispatch independent necessary checks in parallel on qualified resources; minimize scope, not concurrency (`DEV-061`, `GH-069`–`GH-072`).
+5. Resolve blockers actively, maintain exact proof levels, and prefer the simplest safe implementation. Never weaken FD9, Config, WAL, IPFW, recovery or required Native gates (`DEV-048`).
+6. Keep repository hygiene and current handoff accurate; a temporary Source ref is not a development line (`GH-028`–`GH-030`, `DOC-024`).
+7. Deliver the qualified result into `main` and verify it; Source PASS alone never authorizes merge (`GH-024`–`GH-026`).
+
+### End-of-cycle execution gate
+
+Before returning, reconcile the existing Issue/PR workset (no separate registry):
+
+- exact `main`, active PR/head, latest candidate and unique history preserved; if the PR is behind, state the concrete blocker and next action;
+- temporary Source refs within the normal two-ref budget, or an exact preservation/active-job/permission exception and attempted cleanup;
+- all independent necessary READY checks dispatched with real run IDs, or concrete admission blockers and unblocking attempts;
+- changed durable facts and one next action reconciled in the current handoff/state; transient check progress stays in the Issue;
+- the next action closes the approved functional block; do not report a private helper or test count as installed acceptance.
+
+This is the execution checkpoint for the linked existing canonical rules, not an additional rule book. A real blocker keeps the corresponding operation OPEN, not silently PASS. No mandatory safety gate is waived.
+
 ## Mandatory scoped cold start
 
 **Owner-approved process optimisation 11 December 2026.** A new chat still starts from authoritative repository state, not memory. Mandatory minimal read **before a routine edit**:
 
 1. Resolve exact canonical repo, main SHA and active task branch/head; verify current identity, VERSION and PLUGIN_REVISION from source.
-2. Read this AGENTS, current [START_HERE](docs/START_HERE.md), [PROJECT_STATE](docs/PROJECT_STATE.md), relevant rule sections in the six canonical books, and [INDEX](docs/INDEX.md). Select the actual current task/Issue and the relevant specialist contract, original source paths and evidence. Do not automatically load all six books, ROADMAP and full history for a small change.
+2. Read this AGENTS, current [START_HERE](docs/START_HERE.md), [PROJECT_STATE](docs/PROJECT_STATE.md), relevant rule sections in the six canonical books, and [INDEX](docs/INDEX.md). Select the actual current task/Issue and the relevant specialist contract, original source paths and evidence. Do not automatically load all six books, ROADMAP and full history for a small change. Before reconstructing or editing an unfinished candidate, consult the owner-approved [private checkpoint repository](https://github.com/Tolian82/os-zapret2-restyle-checkpoints) and the recovery instructions in START_HERE; compare its latest verified manifest with the active Issue and exact upstream identity. It is backup storage, never a second integration line.
 3. For a GitHub change apply current GH-004/GH-006/GH-007, compare same-scope PRs, and check the exact base/head. For release/package/merge, the full version/release/admission contract remains mandatory.
 4. Escalate document reading by **actual risk**: product runtime/FD9/IPFW/WAL, architecture, migration, Native VM, credentials or packaging require the complete affected DEV/TEST/GH/domain rules and all necessary specialist documents through EOF; conflicting or unknown boundaries require reading full corresponding canonical books. Source-only documentation or tooling edits can use scoped reading and R0 risk-based tests. On missing authority, stop only dependent mutation, do not guess.
+
+**Chromium / Playwright CI:** before preparing, launching or diagnosing any browser gate, read the [mandatory Chromium operational route](docs/GITHUB_PUBLICATION.md#chromium-ci-operational-route) and its linked test/evidence contracts. Reuse the qualified route and its existing fast preflight before requesting an OPNsense VM.
 
 Existing decisions and immutable release identities remain binding. Do not infer access, an installed package, LIVE or CLEAN from a CI fixture. Refer to DOC-016/GH-006.
 

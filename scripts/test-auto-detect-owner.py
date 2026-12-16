@@ -169,14 +169,20 @@ class OwnerGenerationTests(unittest.TestCase):
         self.ps.args = " ".join(self.argv.split())
 
     def witness(self, *, epoch_finalizing_operation=None,
-                reviewed_operation=None, learning_schema3=False):
+                reviewed_operation=None, learning_schema3=False,
+                pending_found_record=None, pending_ordinary_record=None,
+                bound_staged_record=None, managed_learning=False, managed_terminal_record=None):
         return owner_mod._attest_core(
             journal=self.journal, work_root=self.work_root, active=self.active,
             child_pidfile=self.child, monitor_pidfile=self.monitor,
             runner=self.ps, owner_uid=UID,
             epoch_finalizing_operation=epoch_finalizing_operation,
             reviewed_operation=reviewed_operation,
-            learning_schema3=learning_schema3,
+            pending_found_record=pending_found_record,
+            pending_ordinary_record=pending_ordinary_record,
+            bound_staged_record=bound_staged_record,
+            learning_schema3=learning_schema3, managed_learning=managed_learning,
+            **({} if managed_terminal_record is None else {"managed_terminal_record": managed_terminal_record}),
             argv_reader=lambda pid: [EXE, *self.ps.args.split(),
                                      "--sockarg=0x200", "--user=nobody"],
         )
@@ -378,6 +384,88 @@ class OwnerGenerationTests(unittest.TestCase):
                 self.witness(
                     reviewed_operation=OP_ID, learning_schema3=True)
 
+    def test_managed_learning_terminal_physical_owner_is_not_logical_config(self):
+        import stat
+        from auto_detect_origin_map import ORIGIN_FILE
+        from managed_inode_barrier import _payload
+        from neutral_shared_apply_source_gate import LearningSingleEditPreimage
+        from shared_apply_operation import _managed_learning_intent
+        source = '{"schema":1,"evidence":"source-only"}\n'
+        original = "--port=989\n--filter-tcp=443\n"
+        for path in (self.release,self.active):
+            self._write(path/"dvtws.original.args",original)
+            self._write(path/ORIGIN_FILE,source)
+        self.map = dict(schema=3,generation=OP_ID,activation_authorized=True,
+                        evidence=owner_mod.LEARNING_ACTIVE)
+        self.refresh()
+        prior = self.record["detail"]
+        detail = dict(id="d"*32,page="strategies",base=prior["candidate"],
+                      candidate="e"*64,changed_fields=["hostlist.youtubedomains"])
+        successor = self.work_root/detail["id"]
+        shutil.copytree(self.work,successor)
+        (successor/"bundle-seal.json").unlink()
+        self._write(successor/"candidate.xml","<root>new logical config</root>\n")
+        self._write(successor/"plan.json",json.dumps(dict(page="strategies",dependencies=detail["base"],
+                                             changed_fields=detail["changed_fields"])))
+        self._write(successor/"release"/owner_mod.MAP_NAME,json.dumps(dict(self.map,generation=detail["id"])))
+        create_seal(successor,owner=UID)
+        def manifest(owner):
+            return dict(schema=2,generation=owner["id"],candidate_sha256=owner["candidate"],
+                        root_sha256="f"*64,seal_sha256=hashlib.sha256(
+                            (self.work_root/owner["id"]/"bundle-seal.json").read_bytes()).hexdigest())
+        prepared=dict(schema=1,phase="prepared",detail=detail,previous=prior,
+                      manifest=manifest(detail),previous_manifest=manifest(prior))
+        def identity(inode, ctime=1, mtime=1, filemode=stat.S_IFREG|0o600, links=1):
+            return [1,inode,ctime,mtime,7,filemode,UID,os.getegid(),links]
+        edit=LearningSingleEditPreimage(OP_ID,prior["candidate"],prepared["previous_manifest"]["seal_sha256"],
+            detail["id"],detail["candidate"],prepared["manifest"]["seal_sha256"],"1"*64,"2"*64,
+            (("managed/hostlist-youtube.txt","3"*64),("managed/hostlist-user.txt","4"*64)),
+            (("user","5"*64),("youtube","6"*64)),"hostlist-youtube.txt","3"*64,"7"*64,
+            tuple(identity(11)),tuple(identity(12)))
+        row=_managed_learning_intent(prepared,edit,running_sha256="8"*64,
+                                    epoch_sha256="9"*64,ack_anchor=(1,"0"*64))
+        token=".auto-detect-"+"a"*32+".tmp"
+        row.update(ready=dict(device=1,inode=13,mtime_ns=2,size=7,sha256=edit.after_sha256,temp=token),
+                   barrier=dict(directory=identity(14,filemode=stat.S_IFDIR|0o700,links=2),
+                                record=identity(15),sha256=hashlib.sha256(_payload(token)).hexdigest()),
+                   installed=identity(13,ctime=3,mtime=2))
+        terminal=dict(prepared,phase="committed",managed_learning_terminal=row)
+        learning=((2,"youtube","/var/db/zapret2-restyle/auto-detect/learning-"+OP_ID+"-2.txt"),)
+        def verify_pins(*,record,parent,owner_uid):
+            self.assertEqual(parent,self.work_root)
+            self.assertEqual(owner_uid,UID)
+            for k,owner in (("manifest","detail"),("previous_manifest","previous")):
+                work=parent/record[owner]["id"]
+                owner_mod.verify_seal(work,owner=UID)
+                if hashlib.sha256((work/"bundle-seal.json").read_bytes()).hexdigest()!=record[k]["seal_sha256"]:
+                    raise owner_mod.GenerationRefused("fixture root pin changed")
+        with patch.object(owner_mod,"_valid_learning_active",return_value=learning) as mapping, \
+             patch("neutral_root_stage.verify_original_operation_pins",side_effect=verify_pins) as pins:
+            before=self.witness(learning_schema3=True)
+            self._write(self.journal/"operation.json",json.dumps(terminal))
+            def run(record=terminal,**kw):
+                return self.witness(learning_schema3=True,managed_terminal_record=record,**kw)
+            self.assertEqual(run(),before)
+            self.assertEqual(pins.call_count,2)
+            self.assertEqual(mapping.call_args.args[1],prior)
+            with self.assertRaises((owner_mod.GenerationRefused,SharedOperationError)):
+                self.witness(learning_schema3=True)
+            with self.assertRaises(owner_mod.GenerationRefused):
+                run(self.record)
+            with self.assertRaises(owner_mod.GenerationRefused):
+                run(reviewed_operation=OP_ID)
+            self.ps.birth="Sat Nov 14 07:00:00 2026"
+            self.ps.args += " --foreign"
+            with self.assertRaises(owner_mod.GenerationRefused):
+                run()
+            self.ps.birth=START
+            self.ps.args=" ".join(self.argv.split())
+            self._write(successor/"candidate.xml","<root>foreign</root>\n")
+            with self.assertRaises(SharedBundleError):
+                run()
+            self._write(successor/"candidate.xml","<root>new logical config</root>\n")
+            self.assertEqual(run(),before)
+
     def test_schema3_committed_original_fd9_running_owner_gate(self):
         """Running P2c uses original terminal owner; never epoch-finalizing.
 
@@ -413,6 +501,91 @@ class OwnerGenerationTests(unittest.TestCase):
             self._write(self.journal / "operation.json",
                         json.dumps(self.record) + "\n")
             self.assertEqual(self.witness(learning_schema3=True), confirmed)
+            # Same actual sealed fixture, now a pending successor in the
+            # one original journal. The private comparison may inspect the
+            # previous owner; the public worker must still refuse.
+            from shared_apply_operation import FOUND_KIND, FOUND_NAMES
+            successor = "f" * 32
+            def pin(detail):
+                return dict(schema=2, generation=detail["id"],
+                            root_sha256="c" * 64, seal_sha256="d" * 64,
+                            candidate_sha256=detail["candidate"])
+            prior = self.record["detail"]
+            detail = dict(id=successor, page="strategies", base=CANDIDATE,
+                          candidate="e" * 64, changed_fields=[])
+            pending = dict(schema=1, phase="prepared", detail=detail,
+                           previous=prior, manifest=pin(detail),
+                           previous_manifest=pin(prior),
+                           found=dict(schema=1, kind=FOUND_KIND,
+                                      plan_sha256="a" * 64,
+                                      sources=list(FOUND_NAMES)))
+            self._write(self.journal / "operation.json", json.dumps(pending))
+            with self.assertRaises(owner_mod.GenerationRefused):
+                self.witness(learning_schema3=True)
+            self.assertEqual(self.witness(learning_schema3=True,
+                                          pending_found_record=pending), confirmed)
+            wrong = {**pending, "detail": {**detail, "id": "9" * 32}}
+            with self.assertRaises(owner_mod.GenerationRefused):
+                self.witness(learning_schema3=True, pending_found_record=wrong)
+            # Ordinary PREPARED may inspect the same old learning owner,
+            # including a schema1 (List/All) successor. No worker authority.
+            ordinary = {key: value for key, value in pending.items() if key != "found"}
+            with self.assertRaises(owner_mod.GenerationRefused):
+                self.witness(learning_schema3=True, pending_ordinary_record=ordinary)
+            for schema in (1, 2):
+                current = {**ordinary, "manifest": {**ordinary["manifest"], "schema": schema}}
+                self._write(self.journal / "operation.json", json.dumps(current))
+                self.assertEqual(self.witness(learning_schema3=True,
+                                              pending_ordinary_record=current), confirmed)
+                for scope in ({}, {"pending_found_record": current},
+                              {"pending_ordinary_record": current, "pending_found_record": current},
+                              {"pending_ordinary_record": current, "bound_staged_record": current},
+                              {"pending_ordinary_record": current, "epoch_finalizing_operation": OP_ID},
+                              {"pending_ordinary_record": current, "reviewed_operation": OP_ID}):
+                    with self.assertRaises(owner_mod.GenerationRefused):
+                        self.witness(learning_schema3=True, **scope)
+                with self.assertRaises(owner_mod.GenerationRefused):
+                    self.witness(pending_ordinary_record=current)
+                stale = {**current, "phase": "activated"}
+                with self.assertRaises(owner_mod.GenerationRefused):
+                    self.witness(learning_schema3=True, pending_ordinary_record=stale)
+            # Private managed-writing scope retains the exact prior epoch;
+            # the public worker and ordinary PREPARED attester still refuse.
+            from shared_apply_operation import _validate_record
+            managed = {**ordinary, "phase":"managed-writing",
+                "detail":{**detail,"changed_fields":["hostlist.youtubedomains"]},
+                "managed":{"name":"hostlist-youtube.txt","before_sha256":"1"*64,
+                    "after_sha256":"2"*64,"running_sha256":"3"*64,
+                    "before_identity":[1,2,3,4,5,0o100600,UID,0,1],
+                    "learning":{"schema":1,"epoch_sha256":"4"*64,
+                        "ack_sequence":0,"ack_sha256":"4"*64,
+                        "before_tree_sha256":"5"*64,"after_tree_sha256":"6"*64,
+                        "acked_postimages":[["managed/hostlist-youtube.txt","1"*64],
+                            ["managed/hostlist-user.txt","7"*64]],
+                        "owned_source_sha256":[["user","8"*64],["youtube","9"*64]],
+                        "candidate_identity":[1,20,3,4,5,0o100600,UID,0,1]}}}
+            _validate_record(managed)
+            self._write(self.journal / "operation.json",json.dumps(managed))
+            self.assertEqual(self.witness(learning_schema3=True,
+                pending_ordinary_record=managed,managed_learning=True),confirmed)
+            for scope in ({}, {"pending_ordinary_record":managed},
+                          {"pending_ordinary_record":managed,"managed_learning":True,
+                           "pending_found_record":managed},
+                          {"pending_ordinary_record":ordinary,"managed_learning":True}):
+                with self.assertRaises(owner_mod.GenerationRefused):
+                    self.witness(learning_schema3=True,**scope)
+            with patch.object(owner_mod,"_attest_prepared_learning_predecessor",
+                    return_value=(confirmed,"4"*64)) as wrapper:
+                self.assertEqual(owner_mod.attest_managed_learning_predecessor(managed,4),
+                                 (confirmed,"4"*64))
+                wrapper.assert_called_once_with(managed,4,ordinary=True,managed_learning=True)
+                wrapper.return_value=(confirmed,"0"*64)
+                with self.assertRaises(owner_mod.GenerationRefused):
+                    owner_mod.attest_managed_learning_predecessor(managed,4)
+                with self.assertRaises(owner_mod.GenerationRefused):
+                    owner_mod.attest_managed_learning_predecessor(ordinary,4)
+            self._write(self.journal / "operation.json",
+                        json.dumps(self.record) + "\n")
         with patch.object(owner_mod.sys, "platform", "linux"):
             with self.assertRaises(owner_mod.GenerationRefused):
                 owner_mod.attest_learning_running_generation()
@@ -436,6 +609,396 @@ class OwnerGenerationTests(unittest.TestCase):
                         held.side_effect = RuntimeError("FD9_missing")
                         with self.assertRaises(RuntimeError):
                             owner_mod.attest_learning_running_generation()
+
+    def test_prepared_ordinary_learning_epoch_private_wrapper(self):
+        from contextlib import ExitStack
+        from unittest.mock import Mock
+        from auto_detect_epoch_receipts import _canonical
+        prior = {"id": OP_ID, "candidate": CANDIDATE}
+        record = {"phase": "prepared", "previous": prior}
+        proof = owner_mod.LearningGenerationProof(
+            owner_mod.OwnerToken(PID, START, EXE), OP_ID, OP_ID, CANDIDATE,
+            "c" * 64, "d" * 64, ())
+        epoch = {"generation": OP_ID, "files": []}
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(owner_mod.sys, "platform", "freebsd15"))
+            stack.enter_context(patch.object(owner_mod.os, "geteuid", return_value=0))
+            held = stack.enter_context(patch("voice_ipfw_adapter.require_lifecycle_lock"))
+            config = stack.enter_context(patch(
+                "auto_detect_original_lock_handoff.assert_inherited_config_fd"))
+            pins = stack.enter_context(patch("neutral_root_stage.verify_original_operation_pins"))
+            core = stack.enter_context(patch.object(owner_mod, "_attest_core", return_value=proof))
+            store = stack.enter_context(patch.object(owner_mod, "SharedApplyOperation",
+                return_value=Mock(read=Mock(return_value=record))))
+            receipts = stack.enter_context(patch("auto_detect_epoch_receipts.EpochReceipts"))
+            verify = receipts.return_value.verify_learning_stopped_epoch
+            verify.return_value = epoch
+            run = owner_mod.attest_prepared_ordinary_learning_predecessor
+            self.assertEqual(run(record, 4),
+                             (proof, hashlib.sha256(_canonical(epoch)).hexdigest()))
+            self.assertEqual(core.call_count, 2)
+            self.assertEqual(pins.call_count, 3)
+            self.assertEqual(held.call_count, 3)
+            self.assertEqual(config.call_count, 3)
+            self.assertEqual(core.call_args.kwargs["pending_ordinary_record"], record)
+            self.assertNotIn("pending_found_record", core.call_args.kwargs)
+            core.reset_mock()
+            for invalid, fd in ((record, 9), (record, 2), ({**record, "found": {}}, 4)):
+                with self.assertRaises(owner_mod.GenerationRefused):
+                    run(invalid, fd)
+            core.assert_not_called()
+            with self.assertRaises(owner_mod.GenerationRefused):
+                owner_mod.attest_prepared_found_learning_predecessor(record, 4)
+            core.assert_not_called()
+            verify.side_effect = (epoch, {**epoch, "generation": "f" * 32})
+            with self.assertRaises(owner_mod.GenerationRefused):
+                run(record, 4)
+            verify.side_effect = None
+            pins.side_effect = (None, None, ValueError("pin changed"))
+            with self.assertRaises(owner_mod.GenerationRefused):
+                run(record, 4)
+            pins.side_effect = None
+            store.return_value.read.return_value = {**record, "phase": "activated"}
+            with self.assertRaises(owner_mod.GenerationRefused):
+                run(record, 4)
+
+    def test_managed_learning_reads_actual_held_config_base(self):
+        from contextlib import ExitStack
+        import fcntl
+        from unittest.mock import Mock
+        from auto_detect_epoch_receipts import _canonical
+        from auto_detect_original_lock_handoff import assert_inherited_config_fd
+        xml = ('<opnsense><OPNsense><Zapret><general><enabled>1</enabled></general>'
+               '<hostlist><mode>auto</mode><youtubedomains>example.org</youtubedomains>'
+               '</hostlist></Zapret></OPNsense></opnsense>')
+        self._write(self.work / "candidate.xml", xml)
+        self.refresh()
+        seal = (self.work / "bundle-seal.json").read_bytes()
+        record = {"phase": "managed-writing", "previous": {"id": OP_ID},
+                  "previous_manifest": {"seal_sha256": hashlib.sha256(seal).hexdigest()}}
+        proof = owner_mod.LearningGenerationProof(
+            owner_mod.OwnerToken(PID, START, EXE), OP_ID, OP_ID, CANDIDATE,
+            "c" * 64, "d" * 64, ())
+        epoch = {"generation": OP_ID, "files": []}
+        live = self.journal.parent / "config.xml"
+        self._write(live, xml)
+        with ExitStack() as stack:
+            fd = stack.enter_context(live.open("r+b")).fileno()
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            stack.enter_context(patch.object(owner_mod.sys, "platform", "freebsd15"))
+            stack.enter_context(patch.object(owner_mod.os, "geteuid", return_value=0))
+            stack.enter_context(patch.object(owner_mod, "WORK", self.work_root))
+            secure = owner_mod._secure_bytes
+            stack.enter_context(patch.object(owner_mod, "_secure_bytes",
+                side_effect=lambda path, limit, uid: secure(path, limit, UID)))
+            stack.enter_context(patch("voice_ipfw_adapter.require_lifecycle_lock"))
+            stack.enter_context(patch("auto_detect_original_lock_handoff.assert_inherited_config_fd",
+                side_effect=lambda n, p, **kw: assert_inherited_config_fd(n, live, owner_uid=UID)))
+            stack.enter_context(patch("neutral_root_stage.verify_original_operation_pins"))
+            stack.enter_context(patch.object(owner_mod, "SharedApplyOperation",
+                return_value=Mock(read=Mock(return_value=record))))
+            core = stack.enter_context(patch.object(owner_mod, "_attest_core", return_value=proof))
+            receipts = stack.enter_context(patch("auto_detect_epoch_receipts.EpochReceipts"))
+            verify = receipts.return_value.verify_learning_stopped_epoch
+            verify.return_value = epoch
+            def run():
+                return owner_mod._attest_prepared_learning_predecessor(
+                    record, fd, ordinary=True, managed_learning=True)
+            expected = (proof, hashlib.sha256(_canonical(epoch)).hexdigest())
+            self.assertEqual(run(), expected)
+            self._write(live, xml.replace('example.org', 'foreign.net'))
+            core.reset_mock()
+            with self.assertRaises(owner_mod.GenerationRefused):
+                run()
+            core.assert_not_called()
+            self._write(live, xml)
+            self.assertEqual(run(), expected)
+            def race(*args, **kwargs):
+                self._write(live, xml.replace('example.org', 'foreign.net'))
+                return epoch
+            verify.side_effect = race
+            with self.assertRaises(owner_mod.GenerationRefused):
+                run()
+            verify.side_effect = None
+            self._write(live, xml)
+            self.assertEqual(run(), expected)
+            with live.open('rb') as other:
+                with self.assertRaises(BlockingIOError):
+                    fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    def test_managed_learning_saved_config_keeps_physical_owner(self):
+        import fcntl
+        import stat
+        from contextlib import ExitStack
+        from auto_detect_epoch_receipts import _canonical
+        from auto_detect_origin_map import ORIGIN_FILE
+        from auto_detect_original_lock_handoff import assert_inherited_config_fd
+        from managed_inode_barrier import _payload
+        from neutral_shared_apply_source_gate import LearningSingleEditPreimage
+        from shared_apply_operation import SharedApplyOperation, _managed_learning_intent
+        base_xml = ('<opnsense><OPNsense><Zapret><general><enabled>1</enabled></general>'
+                    '<hostlist><mode>auto</mode><youtubedomains>old.example</youtubedomains>'
+                    '</hostlist></Zapret></OPNsense></opnsense>')
+        saved_xml = base_xml.replace('old.example', 'new.example')
+        self._write(self.work/'candidate.xml',base_xml)
+        for path in (self.release,self.active):
+            self._write(path/'dvtws.original.args','--port=989\n')
+            self._write(path/ORIGIN_FILE,'{"schema":1}\n')
+        self.map = dict(schema=3,generation=OP_ID,activation_authorized=True,
+                        evidence=owner_mod.LEARNING_ACTIVE)
+        self.refresh()
+        prior = self.record['detail']
+        detail = dict(id='d'*32,page='strategies',base=prior['candidate'],candidate='e'*64,
+                      changed_fields=['hostlist.youtubedomains'])
+        successor = self.work_root/detail['id']
+        shutil.copytree(self.work,successor)
+        (successor/'bundle-seal.json').unlink()
+        self._write(successor/'candidate.xml',saved_xml)
+        self._write(successor/'plan.json',json.dumps(dict(page='strategies',dependencies=detail['base'],
+                                                        changed_fields=detail['changed_fields'])))
+        create_seal(successor,owner=UID)
+        def manifest(owner):
+            return dict(schema=2,generation=owner['id'],candidate_sha256=owner['candidate'],
+                        root_sha256='f'*64,seal_sha256=hashlib.sha256(
+                            (self.work_root/owner['id']/'bundle-seal.json').read_bytes()).hexdigest())
+        prepared = dict(schema=1,phase='prepared',detail=detail,previous=prior,
+                        manifest=manifest(detail),previous_manifest=manifest(prior))
+        def identity(inode, ctime=1, mtime=1, filemode=stat.S_IFREG|0o600, links=1):
+            return [1,inode,ctime,mtime,7,filemode,UID,os.getegid(),links]
+        epoch = dict(generation=OP_ID,files=[])
+        epoch_sha = hashlib.sha256(_canonical(epoch)).hexdigest()
+        edit = LearningSingleEditPreimage(OP_ID,prior['candidate'],prepared['previous_manifest']['seal_sha256'],
+            detail['id'],detail['candidate'],prepared['manifest']['seal_sha256'],'1'*64,'2'*64,
+            (('managed/hostlist-youtube.txt','3'*64),('managed/hostlist-user.txt','4'*64)),
+            (('user','5'*64),('youtube','6'*64)),'hostlist-youtube.txt','3'*64,'7'*64,
+            tuple(identity(11)),tuple(identity(12)))
+        row = _managed_learning_intent(prepared,edit,running_sha256='8'*64,
+                                      epoch_sha256=epoch_sha,ack_anchor=(0,epoch_sha))
+        token = '.auto-detect-'+'a'*32+'.tmp'
+        row.update(ready=dict(device=1,inode=13,mtime_ns=2,size=7,sha256=edit.after_sha256,temp=token),
+                   barrier=dict(directory=identity(14,filemode=stat.S_IFDIR|0o700,links=2),
+                                record=identity(15),sha256=hashlib.sha256(_payload(token)).hexdigest()),
+                   installed=identity(13,ctime=3,mtime=2))
+        writing = dict(prepared,phase='managed-writing',managed=row)
+        saving = dict(writing,phase='managed-config-saving')
+        live = self.journal.parent/'config.xml'
+        self._write(live,base_xml)
+        store = SharedApplyOperation(self.journal,owner=UID)
+        store._persist_record(writing)
+        core = owner_mod._attest_core
+        with ExitStack() as stack:
+            fd = stack.enter_context(live.open('r+b')).fileno()
+            fcntl.flock(fd,fcntl.LOCK_EX)
+            stack.enter_context(patch.object(owner_mod.sys,'platform','freebsd15'))
+            stack.enter_context(patch.object(owner_mod.os,'geteuid',return_value=0))
+            stack.enter_context(patch.object(owner_mod,'WORK',self.work_root))
+            secure = owner_mod._secure_bytes
+            stack.enter_context(patch.object(owner_mod,'_secure_bytes',
+                side_effect=lambda path,limit,uid:secure(path,limit,UID)))
+            stack.enter_context(patch('voice_ipfw_adapter.require_lifecycle_lock'))
+            stack.enter_context(patch('auto_detect_original_lock_handoff.assert_inherited_config_fd',
+                side_effect=lambda n,p,**kw:assert_inherited_config_fd(n,live,owner_uid=UID)))
+            stack.enter_context(patch('neutral_root_stage.verify_original_operation_pins'))
+            stack.enter_context(patch.object(owner_mod,'SharedApplyOperation',return_value=store))
+            stack.enter_context(patch.object(owner_mod,'_valid_learning_active',return_value=()))
+            def physical(**kw):
+                return core(**dict(kw,journal=self.journal,work_root=self.work_root,active=self.active,
+                    child_pidfile=self.child,monitor_pidfile=self.monitor,runner=self.ps,owner_uid=UID,
+                    argv_reader=lambda pid:[EXE,*self.ps.args.split(),'--sockarg=0x200','--user=nobody']))
+            stack.enter_context(patch.object(owner_mod,'_attest_core',side_effect=physical))
+            verify = stack.enter_context(patch('auto_detect_epoch_receipts.EpochReceipts')).return_value.verify_learning_stopped_epoch
+            verify.return_value = epoch
+            run = owner_mod.attest_managed_learning_predecessor
+            before = run(writing,fd)
+            self.assertEqual(before[0].generation,OP_ID)
+            with self.assertRaises(owner_mod.GenerationRefused):
+                run(writing,fd,saved=True)
+            self.assertEqual(store._checkpoint_managed_config(writing,saved=False,
+                attest=lambda:run(writing,fd)==before,shared_work_parent=self.work_root,
+                managed_learning=True),saving)
+            def confirm():
+                return store._checkpoint_managed_config(saving,saved=True,
+                    attest=lambda:run(saving,fd,saved=True)==before,
+                    shared_work_parent=self.work_root,managed_learning=True)
+            with self.assertRaises(owner_mod.GenerationRefused):
+                confirm()  # base is not a saved candidate
+            self.assertEqual(store.read(),saving)
+            self._write(live,saved_xml)
+            self.assertEqual(run(saving,fd,saved=True),before)
+            with self.assertRaises(owner_mod.GenerationRefused):
+                run(saving,fd)
+            self._write(live,saved_xml.replace('new.example','foreign.example'))
+            with self.assertRaises(owner_mod.GenerationRefused):
+                run(saving,fd,saved=True)
+            self._write(live,saved_xml)
+            def race(*args,**kwargs):
+                self._write(live,base_xml)
+                return epoch
+            verify.side_effect = race
+            with self.assertRaises(owner_mod.GenerationRefused):
+                run(saving,fd,saved=True)
+            verify.side_effect = None
+            self._write(live,saved_xml)
+            self._write(successor/'candidate.xml',base_xml)
+            with self.assertRaises(owner_mod.GenerationRefused):
+                run(saving,fd,saved=True)
+            self._write(successor/'candidate.xml',saved_xml)
+            self.assertEqual(run(saving,fd,saved=True),before)
+            self.assertEqual(store.read(),saving)
+            terminal = confirm()
+            self.assertEqual(terminal['phase'],'committed')
+            self.assertEqual(terminal['managed_learning_terminal'],row)
+            self.assertEqual(store.read(),terminal)
+            self.assertEqual(live.read_text(),saved_xml)
+            # The existing held Config is the new logical image, but the
+            # immutable producer epoch and process remain the predecessor.
+            observe = owner_mod.attest_managed_learning_terminal
+            self.assertEqual(observe(terminal,fd),before)
+            self._write(live,base_xml)
+            with self.assertRaises(owner_mod.GenerationRefused):
+                observe(terminal,fd)
+            self._write(live,saved_xml)
+            verify.return_value = dict(epoch, generation='f'*32)
+            with self.assertRaises(owner_mod.GenerationRefused):
+                observe(terminal,fd)
+            verify.return_value = epoch
+            verify.side_effect = race
+            with self.assertRaises(owner_mod.GenerationRefused):
+                observe(terminal,fd)
+            verify.side_effect = None
+            self._write(live,saved_xml)
+            for wrong in (9,True,2):
+                with self.assertRaises(owner_mod.GenerationRefused):
+                    observe(terminal,wrong)
+            self.assertEqual(observe(terminal,fd),before)
+            self.assertEqual(store.read(),terminal)
+            with live.open('rb') as other:
+                with self.assertRaises(BlockingIOError):
+                    fcntl.flock(other,fcntl.LOCK_EX|fcntl.LOCK_NB)
+
+    def test_managed_learning_recovery_attests_saved_base_without_phase_substitution(self):
+        import fcntl
+        import stat
+        from contextlib import ExitStack
+        from auto_detect_epoch_receipts import _canonical
+        from auto_detect_origin_map import ORIGIN_FILE
+        from auto_detect_original_lock_handoff import assert_inherited_config_fd
+        from managed_inode_barrier import _payload
+        from neutral_shared_apply_source_gate import LearningSingleEditPreimage
+        from shared_apply_operation import SharedApplyOperation, _managed_learning_intent
+        base = ('<opnsense><OPNsense><Zapret><general><enabled>1</enabled></general>'
+                '<hostlist><mode>auto</mode><youtubedomains>old.example</youtubedomains>'
+                '</hostlist></Zapret></OPNsense></opnsense>')
+        saved = base.replace('old.example', 'new.example')
+        self._write(self.work/'candidate.xml',base)
+        for path in (self.release,self.active):
+            self._write(path/'dvtws.original.args','--port=989\n')
+            self._write(path/ORIGIN_FILE,'{"schema":1}\n')
+        self.map = dict(schema=3,generation=OP_ID,activation_authorized=True,
+                        evidence=owner_mod.LEARNING_ACTIVE)
+        self.refresh()
+        prior = self.record['detail']
+        detail = dict(id='d'*32,page='strategies',base=prior['candidate'],candidate='e'*64,
+                      changed_fields=['hostlist.youtubedomains'])
+        successor = self.work_root/detail['id']
+        shutil.copytree(self.work,successor)
+        (successor/'bundle-seal.json').unlink()
+        self._write(successor/'candidate.xml',saved)
+        self._write(successor/'plan.json',json.dumps(dict(page='strategies',dependencies=detail['base'],
+                                                        changed_fields=detail['changed_fields'])))
+        create_seal(successor,owner=UID)
+        def manifest(owner):
+            return dict(schema=2,generation=owner['id'],candidate_sha256=owner['candidate'],
+                        root_sha256='f'*64,seal_sha256=hashlib.sha256(
+                            (self.work_root/owner['id']/'bundle-seal.json').read_bytes()).hexdigest())
+        prepared = dict(schema=1,phase='prepared',detail=detail,previous=prior,
+                        manifest=manifest(detail),previous_manifest=manifest(prior))
+        def identity(inode, ctime=1, mtime=1, filemode=stat.S_IFREG|0o600, links=1):
+            return [1,inode,ctime,mtime,7,filemode,UID,os.getegid(),links]
+        epoch = dict(generation=OP_ID,files=[])
+        epoch_sha = hashlib.sha256(_canonical(epoch)).hexdigest()
+        edit = LearningSingleEditPreimage(OP_ID,prior['candidate'],prepared['previous_manifest']['seal_sha256'],
+            detail['id'],detail['candidate'],prepared['manifest']['seal_sha256'],'1'*64,'2'*64,
+            (('managed/hostlist-youtube.txt','3'*64),('managed/hostlist-user.txt','4'*64)),
+            (('user','5'*64),('youtube','6'*64)),'hostlist-youtube.txt','3'*64,'7'*64,
+            tuple(identity(11)),tuple(identity(12)))
+        row = _managed_learning_intent(prepared,edit,running_sha256='8'*64,
+                                      epoch_sha256=epoch_sha,ack_anchor=(0,epoch_sha))
+        token = '.auto-detect-'+'a'*32+'.tmp'
+        row.update(ready=dict(device=1,inode=13,mtime_ns=2,size=7,sha256=edit.after_sha256,temp=token),
+                   barrier=dict(directory=identity(14,filemode=stat.S_IFDIR|0o700,links=2),
+                                record=identity(15),sha256=hashlib.sha256(_payload(token)).hexdigest()),
+                   installed=identity(13,ctime=3,mtime=2))
+        writing = dict(prepared,phase='managed-writing',managed=row)
+        saving = dict(writing,phase='managed-config-saving')
+        live = self.journal.parent/'config.xml'
+        self._write(live,base)
+        store = SharedApplyOperation(self.journal,owner=UID)
+        store._persist_record(writing)
+        core = owner_mod._attest_core
+        with ExitStack() as stack:
+            fd = stack.enter_context(live.open('r+b')).fileno()
+            fcntl.flock(fd,fcntl.LOCK_EX)
+            stack.enter_context(patch.object(owner_mod.sys,'platform','freebsd15'))
+            stack.enter_context(patch.object(owner_mod.os,'geteuid',return_value=0))
+            stack.enter_context(patch.object(owner_mod,'WORK',self.work_root))
+            secure = owner_mod._secure_bytes
+            stack.enter_context(patch.object(owner_mod,'_secure_bytes',
+                side_effect=lambda path,limit,uid:secure(path,limit,UID)))
+            stack.enter_context(patch('voice_ipfw_adapter.require_lifecycle_lock'))
+            stack.enter_context(patch('auto_detect_original_lock_handoff.assert_inherited_config_fd',
+                side_effect=lambda n,p,**kw:assert_inherited_config_fd(n,live,owner_uid=UID)))
+            stack.enter_context(patch('neutral_root_stage.verify_original_operation_pins'))
+            stack.enter_context(patch.object(owner_mod,'SharedApplyOperation',return_value=store))
+            stack.enter_context(patch.object(owner_mod,'_valid_learning_active',return_value=()))
+            def physical(**kw):
+                return core(**dict(kw,journal=self.journal,work_root=self.work_root,active=self.active,
+                    child_pidfile=self.child,monitor_pidfile=self.monitor,runner=self.ps,owner_uid=UID,
+                    argv_reader=lambda pid:[EXE,*self.ps.args.split(),'--sockarg=0x200','--user=nobody']))
+            stack.enter_context(patch.object(owner_mod,'_attest_core',side_effect=physical))
+            verify = stack.enter_context(patch('auto_detect_epoch_receipts.EpochReceipts')).return_value.verify_learning_stopped_epoch
+            verify.return_value = epoch
+            run = owner_mod.attest_managed_learning_predecessor
+            before = run(writing,fd)
+            with self.assertRaises(owner_mod.GenerationRefused):
+                run(writing,fd,recover_base=True)
+            store._persist_record(saving)
+            self.assertEqual(run(saving,fd,recover_base=True),before)
+            self.assertEqual(store.read(),saving)
+            for kw in ({},{'saved':True},{'saved':True,'recover_base':True},{'recover_base':1}):
+                with self.assertRaises(owner_mod.GenerationRefused):
+                    run(saving,fd,**kw)
+            self._write(live,saved)
+            self.assertEqual(run(saving,fd,saved=True),before)
+            with self.assertRaises(owner_mod.GenerationRefused):
+                run(saving,fd,recover_base=True)
+            self._write(live,base.replace('old.example','foreign.example'))
+            with self.assertRaises(owner_mod.GenerationRefused):
+                run(saving,fd,recover_base=True)
+            self._write(live,base)
+            restore = dict(device=1,inode=16,mtime_ns=4,size=7,sha256=edit.before_sha256,
+                           temp='.auto-detect-'+'b'*32+'.tmp')
+            pending = dict(saving,managed=dict(row,restore=restore))
+            store._persist_record(pending)
+            self.assertEqual(run(pending,fd,recover_base=True),before)
+            with self.assertRaises(owner_mod.GenerationRefused):
+                run(saving,fd,recover_base=True)
+            def race(*args,**kwargs):
+                self._write(live,saved)
+                return epoch
+            verify.side_effect = race
+            with self.assertRaises(owner_mod.GenerationRefused):
+                run(pending,fd,recover_base=True)
+            verify.side_effect = None
+            self._write(live,base)
+            self.assertEqual(run(pending,fd,recover_base=True),before)
+            self._write(live,saved)
+            with self.assertRaises(owner_mod.GenerationRefused):
+                run(pending,fd,saved=True)
+            self.assertEqual(store.read(),pending)
+            with live.open('rb') as other:
+                with self.assertRaises(BlockingIOError):
+                    fcntl.flock(other,fcntl.LOCK_EX|fcntl.LOCK_NB)
 
     def test_freebsd_kernel_argv_above_ps_limit_and_malformed_refusal(self):
         long_argv = [EXE, "--port=989", "--lua-init=@" + "x" * 2200,
@@ -710,7 +1273,7 @@ class OwnerGenerationTests(unittest.TestCase):
         self.ps.stopped = True
         return proof, producer, folder
 
-    def _stopped_learning_witness(self, producer, learning):
+    def _stopped_learning_witness(self, producer, learning, **scope):
         with patch("auto_detect_storage.ROOT", producer):
             with patch.object(owner_mod, "_valid_learning_active",
                               return_value=learning):
@@ -718,7 +1281,7 @@ class OwnerGenerationTests(unittest.TestCase):
                     journal=self.journal, work_root=self.work_root,
                     active=self.active, child_pidfile=self.child,
                     monitor_pidfile=self.monitor, epoch_root=self.epochs,
-                    runner=self.ps, owner_uid=UID, learning_schema3=True)
+                    runner=self.ps, owner_uid=UID, learning_schema3=True, **scope)
 
     def test_stopped_learning_original_epoch_and_no_process_reattested(self):
         proof, producer, folder = self._stopped_learning_fixture()
@@ -783,6 +1346,413 @@ class OwnerGenerationTests(unittest.TestCase):
         self._write(self.journal / "operation.json",
                     json.dumps(self.record) + "\n")
         refuses()
+
+    def test_bound_partial_stop_original_epoch_not_a_running_or_stopped_proof(self):
+        proof, producer, folder = self._stopped_learning_fixture()
+        self._write(self.child, str(PID) + "\n")
+        self.ps.stopped = False
+        daemon = self.run / "daemon.pid"
+        before = {p.name: p.read_bytes() for p in folder.iterdir()}
+        # This fixture isolates the bound-owner selector, not the journal
+        # validator: retain the full original manifest pin shape.
+        record = dict(self.record, manifest={
+            "schema": 2, "generation": OP_ID, "root_sha256": "d" * 64,
+            "seal_sha256": "e" * 64, "candidate_sha256": CANDIDATE,
+        })
+        extra_monitor = False
+        binary = EXE
+        vector = [EXE, *self.ps.args.split(), "--sockarg=0x200", "--user=nobody"]
+
+        def runner(argv, **kwargs):
+            if argv[0] == "/usr/bin/procstat":
+                return subprocess.CompletedProcess(argv, 0,
+                    f"PID COMM OSREL PATH\n{PID} dvtws2 1500000 {binary}\n", "")
+            answer = self.ps(argv, **kwargs)
+            if "-A" in argv and extra_monitor:
+                answer.stdout += f"{MONITOR_PID} /bin/sh {MONITOR}\n"
+            return answer
+
+        def witness(**scope):
+            return owner_mod._attest_stopped_core(
+                journal=self.journal, work_root=self.work_root, active=self.active,
+                child_pidfile=self.child, monitor_pidfile=self.monitor,
+                epoch_root=self.epochs, runner=runner, owner_uid=UID,
+                learning_schema3=True, daemon_pidfile=daemon,
+                argv_reader=lambda pid: vector, **scope)
+
+        with patch("auto_detect_storage.ROOT", producer), \
+                patch.object(owner_mod, "_valid_learning_active", return_value=proof.learning), \
+                patch.object(owner_mod.SharedApplyOperation, "read", return_value=record) as wal:
+            def continuation():
+                return witness(stop_continuation_operation=OP_ID)
+            result = continuation()
+            self.assertIs(type(result), owner_mod.StopContinuationProof)
+            self.assertEqual((result.pid, result.started, result.operation_id),
+                             (PID, START, OP_ID))
+            self.assertEqual(result.argv_sha256, proof.final_args_sha256)
+            with self.assertRaises(owner_mod.GenerationRefused):
+                witness()  # never a STOPPED/ACK proof while child survives
+            with self.assertRaises((owner_mod.GenerationRefused, OSError)):
+                self.witness(learning_schema3=True)  # never RUNNING without monitor
+            self.ps.birth = "Sat Nov 14 07:00:00 2026"
+            with self.assertRaises(owner_mod.GenerationRefused):
+                continuation()
+            self.ps.birth = START
+            vector.append("--foreign")
+            with self.assertRaises(owner_mod.GenerationRefused):
+                continuation()
+            vector.pop()
+            binary = "/bin/false"
+            with self.assertRaises(owner_mod.GenerationRefused):
+                continuation()
+            binary = EXE
+            self.ps.extra = True
+            with self.assertRaises(owner_mod.GenerationRefused):
+                continuation()
+            self.ps.extra = False
+            extra_monitor = True
+            with self.assertRaises(owner_mod.GenerationRefused):
+                continuation()
+            extra_monitor = False
+            daemon.symlink_to(self.run / "missing")
+            with self.assertRaises(owner_mod.GenerationRefused):
+                continuation()
+            daemon.unlink()
+            self._write(self.child, "9999\n")
+            with self.assertRaises(owner_mod.GenerationRefused):
+                continuation()
+            self._write(self.child, str(PID) + "\n")
+            for wrong in (dict(record, phase="prepared"), dict(record, manifest={"schema": 1}),
+                          dict(record, found={}), dict(record, failure={})):
+                wal.return_value = wrong
+                with self.assertRaises(owner_mod.GenerationRefused):
+                    continuation()
+            wal.return_value = record
+            for scope in ({"stop_continuation_operation": "f" * 32},
+                          {"stop_continuation_operation": OP_ID, "allow_transition": True},
+                          {"stop_continuation_operation": OP_ID, "restored_record": record}):
+                with self.assertRaises(owner_mod.GenerationRefused):
+                    witness(**scope)
+            self.assertEqual(continuation(), result)
+            self.assertEqual({p.name: p.read_bytes() for p in folder.iterdir()}, before)
+            epoch = folder / "epoch.json"
+            damaged = json.loads(epoch.read_bytes())
+            damaged["owner_pid"] = 9999
+            self._write(epoch, json.dumps(damaged, sort_keys=True, separators=(",", ":")) + "\n")
+            with self.assertRaises((ReceiptRefused, owner_mod.GenerationRefused)):
+                continuation()
+
+
+    def test_bound_exited_stop_finalization_is_distinct_and_refuses_pid_reuse(self):
+        proof, producer, folder = self._stopped_learning_fixture()
+        daemon = self.run / "daemon.pid"
+        record = dict(self.record, manifest={
+            "schema": 2, "generation": OP_ID, "root_sha256": "d" * 64,
+            "seal_sha256": "e" * 64, "candidate_sha256": CANDIDATE,
+        })
+        before = {p.name: p.read_bytes() for p in folder.iterdir()}
+        with patch.object(owner_mod.SharedApplyOperation, "read", return_value=record) as wal:
+            def finalization(**scope):
+                return self._stopped_learning_witness(
+                    producer, proof.learning, daemon_pidfile=daemon,
+                    stop_finalization_operation=OP_ID, **scope)
+            result = finalization()
+            self.assertIs(type(result), owner_mod.StopFinalizationProof)
+            self.assertEqual((result.operation_id, result.pid, result.started),
+                             (OP_ID, PID, START))
+            self.assertEqual(result.argv_sha256, proof.final_args_sha256)
+            self.assertEqual(finalization(), result)
+            self.assertEqual({p.name: p.read_bytes() for p in folder.iterdir()}, before)
+            for rows in (f"{PID} /bin/sleep 20\n",
+                         f"777 {EXE}\n", f"777 /bin/sh {MONITOR}\n"):
+                self.ps.stopped_rows = rows
+                with self.assertRaises(owner_mod.GenerationRefused):
+                    finalization()
+            self.ps.stopped_rows = "0 [kernel]\n1 /sbin/init\n77 /bin/ps\n"
+            for path in (self.child, self.monitor, daemon):
+                path.symlink_to(self.run / "missing")
+                with self.assertRaises(owner_mod.GenerationRefused):
+                    finalization()
+                path.unlink()
+            for wrong in (dict(record, phase="prepared"), dict(record, stop_force={}),
+                          dict(record, manifest={"schema": 1})):
+                wal.return_value = wrong
+                with self.assertRaises(owner_mod.GenerationRefused):
+                    finalization()
+            wal.return_value = record
+            with self.assertRaises(owner_mod.GenerationRefused):
+                finalization(stop_continuation_operation=OP_ID)
+            self.assertEqual(finalization(), result)
+
+    def test_pending_auto_stop_reuses_exact_prior_epoch_without_terminal_projection(self):
+        from shared_apply_operation import (
+            RUNNING_AUTO_RETIRING, _running_auto_retirement_digest, SharedApplyOperation)
+        proof, producer, folder = self._stopped_learning_fixture()
+        daemon = self.run / "daemon.pid"
+        previous = dict(self.record, manifest={
+            "schema": 2, "generation": OP_ID, "root_sha256": "d" * 64,
+            "seal_sha256": "e" * 64, "candidate_sha256": CANDIDATE,
+        })
+        epoch = json.loads((folder / "epoch.json").read_bytes())
+        pending = {"schema": 1, "phase": RUNNING_AUTO_RETIRING,
+            "detail": {"id": "f" * 32, "page": "strategies",
+                       "base": CANDIDATE, "candidate": "9" * 64,
+                       "changed_fields": ["general.autorestart"]},
+            "previous": previous["detail"], "previous_manifest": previous["manifest"],
+            "running_auto_retirement": {"schema": 1, "previous_record": previous,
+                "candidate_seal_sha256": "8" * 64,
+                "running_proof_sha256": _running_auto_retirement_digest(proof, epoch)}}
+        store = SharedApplyOperation(self.journal, owner=UID)
+        store._persist_record(pending)
+        original = (self.journal / "operation.json").read_bytes()
+        def final(**scope):
+            return self._stopped_learning_witness(producer, proof.learning,
+                daemon_pidfile=daemon, stop_finalization_operation=OP_ID, **scope)
+        with self.assertRaises(owner_mod.GenerationRefused):
+            final()
+        result = final(pending_auto_retirement_record=pending)
+        self.assertIs(type(result), owner_mod.StopFinalizationProof)
+        self.assertEqual((result.pid, result.started, result.operation_id), (PID, START, OP_ID))
+        with self.assertRaises(owner_mod.GenerationRefused):
+            self._stopped_learning_witness(producer, proof.learning,
+                pending_auto_retirement_record=pending)
+        with self.assertRaises(owner_mod.GenerationRefused):
+            final(pending_auto_retirement_record=pending, force_finalization=True)
+        with self.assertRaises(owner_mod.GenerationRefused):
+            final(pending_auto_retirement_record=previous)
+        bad = {**pending, "running_auto_retirement": {
+            **pending["running_auto_retirement"], "running_proof_sha256": "0"*64}}
+        store._persist_record(bad)
+        with self.assertRaises(owner_mod.GenerationRefused):
+            final(pending_auto_retirement_record=pending)
+        with self.assertRaises(owner_mod.GenerationRefused):
+            final(pending_auto_retirement_record=bad)
+        store._persist_record(pending)
+        self.ps.stopped_rows = f"{PID} /bin/sleep 20\n"
+        with self.assertRaises(owner_mod.GenerationRefused):
+            final(pending_auto_retirement_record=pending)
+        self.ps.stopped_rows = "0 [kernel]\n1 /sbin/init\n77 /bin/ps\n"
+        self.assertEqual(final(pending_auto_retirement_record=pending), result)
+        # Existing continuation proof must bind the same original child
+        # and epoch even after the monitor has exited.
+        self._write(self.child, str(PID) + "\n")
+        self.ps.stopped = False
+        vector = [EXE, *self.ps.args.split(), "--sockarg=0x200", "--user=nobody"]
+        def runner(argv, **kwargs):
+            if argv[0] == "/usr/bin/procstat":
+                return subprocess.CompletedProcess(argv, 0,
+                    f"PID COMM OSREL PATH\n{PID} dvtws2 1500000 {EXE}\n", "")
+            return self.ps(argv, **kwargs)
+        with patch("auto_detect_storage.ROOT", producer), \
+                patch.object(owner_mod, "_valid_learning_active", return_value=proof.learning):
+            def continuation():
+                return owner_mod._attest_stopped_core(
+                    journal=self.journal, work_root=self.work_root, active=self.active,
+                    child_pidfile=self.child, monitor_pidfile=self.monitor,
+                    epoch_root=self.epochs, runner=runner, owner_uid=UID,
+                    learning_schema3=True, daemon_pidfile=daemon,
+                    argv_reader=lambda pid: vector, stop_continuation_operation=OP_ID,
+                    pending_auto_retirement_record=pending)
+            partial = continuation()
+            self.assertIs(type(partial), owner_mod.StopContinuationProof)
+            self.assertEqual((partial.pid, partial.started, partial.epoch_sha256),
+                             (result.pid, result.started, result.epoch_sha256))
+            vector.append("--foreign")
+            with self.assertRaises(owner_mod.GenerationRefused):
+                continuation()
+            vector.pop()
+            self.assertEqual(continuation(), partial)
+        self.assertEqual((self.journal / "operation.json").read_bytes(), original)
+        self.assertEqual(store.read(), pending)
+
+        # Original P1/P2 may use the stopped identity only after the durable
+        # exact old-owner cleanup checkpoint. No generic terminal projection.
+        self.child.unlink()
+        self.ps.stopped = True
+        with self.assertRaises(owner_mod.GenerationRefused):
+            final(pending_auto_retirement_record=pending, pending_auto_learning=True)
+        cleanup = {key: getattr(result, key) for key in (
+            "operation_id", "candidate_sha256", "pid", "started",
+            "argv_sha256", "epoch_sha256")}
+        cleanup.update(schema=1, stage="cleanup", seal_sha256=previous["manifest"]["seal_sha256"],
+                       observed_at="2026-12-03T07:20:00Z")
+        checkpoint = {**pending, "stop_cleanup": cleanup}
+        store._persist_record(checkpoint)
+        def learning(record):
+            return final(pending_auto_retirement_record=record, pending_auto_learning=True)
+        self.assertEqual(learning(checkpoint), proof)
+        with self.assertRaises(owner_mod.GenerationRefused):
+            learning(pending)
+        with self.assertRaises(owner_mod.GenerationRefused):
+            final(pending_auto_learning=True)
+        with self.assertRaises(owner_mod.GenerationRefused):
+            self._stopped_learning_witness(producer, proof.learning)
+        for key, value in (("pid", PID + 1), ("argv_sha256", "0"*64),
+                           ("epoch_sha256", "0"*64)):
+            wrong = {**checkpoint, "stop_cleanup": {**cleanup, key: value}}
+            store._persist_record(wrong)
+            with self.assertRaises(owner_mod.GenerationRefused):
+                learning(wrong)
+        store._persist_record(checkpoint)
+        self.ps.stopped_rows = f"{PID} /bin/sleep 20\n"
+        with self.assertRaises(owner_mod.GenerationRefused):
+            learning(checkpoint)
+        self.ps.stopped_rows = "0 [kernel]\n1 /sbin/init\n77 /bin/ps\n"
+        self.assertEqual(learning(checkpoint), proof)
+        self.assertEqual(store.read(), checkpoint)
+
+        # The real cross-process scope re-reads the exact actual WAL under
+        # FD9; only the native environment and physical witnesses are mocked.
+        scope_type = owner_mod.PendingAutoLearningScope
+        with patch.object(owner_mod.sys, "platform", "freebsd15"), \
+                patch.object(owner_mod.os, "geteuid", return_value=0), \
+                patch("voice_ipfw_adapter.require_lifecycle_lock"), \
+                patch.object(owner_mod.SharedApplyOperation, "read") as wal, \
+                patch.object(owner_mod, "attest_pending_auto_stopped_learning", return_value=proof) as actual, \
+                patch.object(owner_mod, "attest_learning_stopped_generation", side_effect=owner_mod.GenerationRefused("ordinary")):
+            wal.return_value = checkpoint
+            scope = scope_type.from_record(checkpoint)
+            self.assertEqual(scope.generation, OP_ID)
+            self.assertEqual(scope(), proof)
+            self.assertEqual(owner_mod.attest_original_stopped_learning_for_scope(scope), proof)
+            actual.assert_called_with(checkpoint)
+            with self.assertRaises(owner_mod.GenerationRefused):
+                owner_mod.attest_original_stopped_learning_for_scope(lambda: proof)
+            for stale in (scope_type("f"*32, scope.wal_sha256),
+                          scope_type(OP_ID, "0"*64)):
+                with self.assertRaises(owner_mod.GenerationRefused):
+                    stale()
+            wal.return_value = pending
+            with self.assertRaises(owner_mod.GenerationRefused):
+                scope()
+            wal.return_value = checkpoint
+            with patch("neutral_root_stage.verify_original_operation_pins"), \
+                    patch("voice_ipfw_adapter.shared_release_manifest",
+                          return_value={"rule_base":19000, "rule_max":19099}), \
+                    patch("voice_ipfw_adapter.FreeBSDIPFWAdapter"), \
+                    patch("voice_firewall_transaction.verify_prior_state") as verify:
+                self.assertEqual(scope.require_empty_ipfw(), proof)
+                self.assertEqual(verify.call_args.args[1:],
+                    ({"rule_base":19000, "rule_max":19099, "rules":{}, "tables":{}},)*2)
+                verify.side_effect = RuntimeError("foreign IPFW")
+                with self.assertRaises(RuntimeError):
+                    scope.require_empty_ipfw()
+        self.assertEqual(store.read(), checkpoint)
+
+    def test_bound_staged_learning_owner_private_exact_scope(self):
+        proof, _, _ = self._stopped_learning_fixture()
+        self._write(self.child, str(PID) + "\n")
+        self._write(self.monitor, str(MONITOR_PID) + "\n")
+        self.ps.stopped = False
+        for phase in ("activating", "activated"):
+            current = dict(self.record, phase=phase, manifest={"schema": 2})
+            with patch.object(owner_mod.SharedApplyOperation, "read", return_value=current), \
+                    patch.object(owner_mod, "_valid_learning_active", return_value=proof.learning):
+                self.assertEqual(self.witness(learning_schema3=True,
+                                             bound_staged_record=current), proof)
+                for scope in ({}, {"bound_staged_record": dict(current, phase="prepared")},
+                              {"bound_staged_record": current, "epoch_finalizing_operation": OP_ID},
+                              {"bound_staged_record": current, "pending_found_record": current}):
+                    with self.assertRaises(owner_mod.GenerationRefused):
+                        self.witness(learning_schema3=True, **scope)
+        for current in (dict(self.record, phase="prepared", manifest={"schema": 2}),
+                        dict(self.record, phase="activated", manifest={"schema": 1}),
+                        dict(self.record, phase="activated", manifest={"schema": 2}, found={})):
+            with patch.object(owner_mod.SharedApplyOperation, "read", return_value=current):
+                with self.assertRaises(owner_mod.GenerationRefused):
+                    self.witness(learning_schema3=True, bound_staged_record=current)
+
+    def test_bound_staged_learning_seed_is_read_only_and_refuses_finished_epoch(self):
+        from auto_detect_epoch_receipts import _canonical
+        proof, producer, folder = self._stopped_learning_fixture()
+        epoch = folder / "epoch.json"
+        epoch_bytes = epoch.read_bytes()
+        epoch.unlink()
+        gid = os.getegid() or 65534
+        # Portable fixture with genuine files. Inject only the native
+        # layout/credential reader and exact running P2c owner.
+        queue = DurableInbox(producer, owner_uid=UID, writer_gid=gid)
+        receipts = EpochReceipts(self.epochs, owner_uid=UID, writer_gid=gid)
+        seed = (folder / "pretraffic.json").read_bytes()
+        def read_file(path, **kw):
+            return path.lstat(), path.read_bytes()
+        with patch.object(queue, "_verify"), patch.object(queue, "segments", return_value=[]), \
+                patch.object(owner_mod, "_valid_learning_active", return_value=proof.learning), \
+                patch("auto_detect_debug_window._read_exact", side_effect=read_file), \
+                patch("sys.platform", "linux"):
+            queue._held = True
+            try:
+                def verify():
+                    return receipts.verify_learning_running_pretraffic(
+                        proof, queue, workspace=self.work, attest=lambda: proof)
+                self.assertEqual(verify(), hashlib.sha256(seed).hexdigest())
+                self.assertEqual(set(os.listdir(folder)), {"pretraffic.json"})
+                path = Path(proof.learning[0][2])
+                path.write_bytes(b"native append")
+                self.assertEqual(verify(), hashlib.sha256(seed).hexdigest())
+                moved = path.with_suffix(".old")
+                path.rename(moved)
+                path.write_bytes(b"native append")
+                with self.assertRaises(ReceiptRefused):
+                    verify()
+                path.unlink()
+                moved.rename(path)
+                epoch.write_bytes(epoch_bytes)
+                epoch.chmod(0o600)
+                with self.assertRaises(ReceiptRefused):
+                    verify()
+                self.assertEqual(epoch.read_bytes(), epoch_bytes)
+                epoch.unlink()
+                result = receipts.finish_learning_running(
+                    proof, queue, workspace=self.work, attest=lambda: proof)
+                self.assertEqual(epoch.read_bytes(), _canonical(result))
+                self.assertEqual(epoch.read_bytes(), epoch_bytes)
+            finally:
+                queue._held = False
+
+    def test_stopped_learning_pending_found_private_scope(self):
+        # Only the pending-owner selector is isolated here; the existing
+        # immutable epoch, active release and process census fixture is real.
+        proof, producer, _ = self._stopped_learning_fixture()
+        prior = dict(self.record["detail"])
+        pending = {
+            "phase": "found-config-saving",
+            "previous": prior,
+            "detail": dict(prior, id="f" * 32, base=prior["candidate"]),
+            "found": {}, "manifest": {"schema": 1},
+            "previous_manifest": {"schema": 2},
+        }
+        def witness(**scope):
+            return self._stopped_learning_witness(producer, proof.learning, **scope)
+
+        for phase in ("prepared", "found-files-writing", "found-files-written",
+                      "found-config-saving", "found-config-saved", "found-restoring"):
+            current = dict(pending, phase=phase)
+            with patch.object(owner_mod.SharedApplyOperation, "read", return_value=current):
+                self.assertEqual(witness(pending_found_record=current), proof)
+                with self.assertRaises(owner_mod.GenerationRefused):
+                    witness()
+                with self.assertRaises(owner_mod.GenerationRefused):
+                    witness(pending_found_record=pending if current != pending
+                            else dict(pending, manifest={"schema": 2}))
+                with self.assertRaises(owner_mod.GenerationRefused):
+                    witness(pending_found_record=current, allow_transition=True)
+        for phase in ("activating", "activated", "committed"):
+            current = dict(pending, phase=phase)
+            with patch.object(owner_mod.SharedApplyOperation, "read", return_value=current):
+                with self.assertRaises(owner_mod.GenerationRefused):
+                    witness(pending_found_record=current)
+        for change in ({"previous_manifest": {"schema": 1}},
+                       {"detail": dict(prior)},
+                       {"detail": dict(pending["detail"], base="0" * 64)}):
+            current = dict(pending, **change)
+            with patch.object(owner_mod.SharedApplyOperation, "read", return_value=current):
+                with self.assertRaises(owner_mod.GenerationRefused):
+                    witness(pending_found_record=current)
+        self.ps.stopped = False
+        with patch.object(owner_mod.SharedApplyOperation, "read", return_value=pending):
+            with self.assertRaises(owner_mod.GenerationRefused):
+                witness(pending_found_record=pending)
 
     def test_stopped_learning_public_attester_never_authorizes_cleanup(self):
         proof, _, _ = self._stopped_learning_fixture()

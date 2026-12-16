@@ -530,6 +530,172 @@ class EffectiveKnownTests(unittest.TestCase):
                                     "native_original_config_fd9_required"):
             prepare_native_found_intent("a" * 32, 1, "b" * 64)
 
+    def test_native_found_fresh_base_drift_refuses_before_p2_or_wal(self):
+        plan = {"page": "strategies", "result": "prepared", "dependencies": "a" * 64,
+                "found_intent": {"config_revision": "a" * 64, "commit_authorized": False},
+                "found_batch": {}, "changed_fields": []}
+        raw = json.dumps(plan).encode()
+        with patch("sys.platform", "freebsd15"), patch("os.geteuid", return_value=0), \
+                patch("voice_ipfw_adapter.require_lifecycle_lock"), \
+                patch("auto_detect_original_lock_handoff.assert_inherited_config_fd"), \
+                patch("shared_apply_seal._stat"), \
+                patch("shared_apply_seal.verify_seal", return_value={
+                    "sha256": {"plan.json": hashlib.sha256(raw).hexdigest()}}), \
+                patch("auto_detect_effective_known._target", return_value=(raw, None)), \
+                patch("auto_detect_effective_known.exclusive_destination_lock") as lock, \
+                patch("shared_apply_operation.SharedApplyOperation") as store:
+            with self.assertRaisesRegex(EffectiveKnownRefused, "native_found_base_config_changed"):
+                prepare_native_found_intent("b" * 32, 4, "c" * 64, runtime_mode="1",
+                                            base_digest="d" * 64, stopped_only=True)
+            lock.assert_not_called()
+            store.assert_not_called()
+
+    def test_private_bound_found_save_uses_fresh_base_and_separate_source_pipe(self):
+        from contextlib import nullcontext
+        from types import SimpleNamespace
+        from auto_detect_effective_known import begin_native_bound_found_save_locked, main
+        from neutral_shared_apply_source_gate import MARKER, OriginalSourceGateRefused
+        operation = "a" * 32
+        base, candidate = "b" * 64, "c" * 64
+        old = {"id": "d" * 32, "candidate": base}
+        record = {"old": old}
+        raw = b"\0".join([MARKER, b"--filter-tcp=443", *([b""] * 9),
+                            b"list", b"989", b"igb0"]) + b"\0"
+        saved = object()
+        ready = lambda: None
+
+        def invoke(frame, queue_fd=None):
+            read_fd, write_fd = os.pipe()
+            source_fd = fcntl.fcntl(read_fd, fcntl.F_DUPFD, 10)
+            os.close(read_fd)
+            try:
+                os.write(write_fd, frame)
+                os.close(write_fd)
+                write_fd = None
+                return begin_native_bound_found_save_locked(
+                    operation, 4, candidate, base_digest=base, runtime_mode="1",
+                    source_fd=source_fd, queue_fd=queue_fd, before_save=ready)
+            finally:
+                os.close(source_fd)
+                if write_fd is not None:
+                    os.close(write_fd)
+
+        with patch("sys.platform", "freebsd15"), patch("os.geteuid", return_value=0), \
+                patch("voice_ipfw_adapter.require_lifecycle_lock"), \
+                patch("auto_detect_original_lock_handoff.assert_inherited_config_fd"), \
+                patch("shared_apply_operation.SharedApplyOperation",
+                      return_value=SimpleNamespace(read=lambda: record)), \
+                patch("shared_apply_operation.committed_owner", return_value=old), \
+                patch("shared_apply_operation.committed_manifest", return_value=None) as pin, \
+                patch("auto_detect_destination_commit._bound_found_queue_scope",
+                      side_effect=lambda fd: nullcontext()) as scope, \
+                patch("auto_detect_effective_known.prepare_native_found_intent") as prepare, \
+                patch("auto_detect_destination_commit.shared_apply_bound_found_files_original_fd9",
+                      return_value=saved) as write:
+            with self.assertRaises(OriginalSourceGateRefused):
+                invoke(raw[:-1])
+            prepare.assert_not_called()
+            write.assert_not_called()
+            with self.assertRaises(EffectiveKnownRefused):
+                invoke(raw, 3)  # inert old owner must not acquire a queue
+            pin.return_value = {"schema": 2}
+            with self.assertRaises(EffectiveKnownRefused):
+                invoke(raw)
+            prepare.assert_not_called()
+            write.assert_not_called()
+            self.assertIs(invoke(raw, 3), saved)
+            prepare.assert_called_once_with(operation, 4, candidate, runtime_mode="1",
+                                            base_digest=base, stopped_only=True)
+            write.assert_called_once_with(operation, 4, raw_pipe=raw, config_digest=base,
+                                          before_save=ready, queue_fd=3)
+            self.assertEqual(scope.call_args.args, (3,))
+        # Old/incomplete native begin protocol cannot infer the base.
+        self.assertEqual(main(["begin-found-save-locked", operation, candidate, "1"]), 64)
+
+    def test_running_bound_found_native_transport_uses_original_fifo_and_claim(self):
+        from contextlib import nullcontext, ExitStack
+        from types import SimpleNamespace
+        from auto_detect_effective_known import begin_native_bound_found_save_locked
+        from neutral_shared_apply_source_gate import MARKER
+        from shared_apply_operation import _config_observation_witness
+        operation, base, candidate = "a"*32, "b"*64, "c"*64
+        old = {"id":"d"*32,"candidate":base,"page":"strategies"}
+        detail = dict(id=operation,page="strategies",base=base,candidate=candidate,
+                      changed_fields=["hostlist.youtubedomains"])
+        initial = {"phase":"committed","detail":old}
+        active = {"phase":"activating","detail":detail,"found":{"plan_sha256":"e"*64}}
+        saved = {**active,"phase":"found-config-saving"}
+        current = [initial]
+        raw = b"\0".join([MARKER,b"--filter-tcp=443",*([b""]*9),b"list",b"989",b"igb0"])+b"\0"
+        witness = object()
+        callbacks=[]
+        def ready(): callbacks.append("ready")
+        def begin(*a,**kw): current[0]=active; return active,object()
+        def activate(op, proof, *,config_fd,before_save):
+            self.assertEqual((op,proof,config_fd),(operation,
+                _config_observation_witness(detail,"e"*64,base),4))
+            self.assertEqual(current[0],active)
+            current[0]=saved; before_save(); return saved,object()
+        def invoke(frame,*,stopped=False,**kw):
+            r,w=os.pipe()
+            fd=fcntl.fcntl(r,fcntl.F_DUPFD,10); os.close(r)
+            try:
+                os.write(w,frame); os.close(w); w=None
+                return begin_native_bound_found_save_locked(operation,4,candidate,
+                    base_digest=base,runtime_mode="1",source_fd=fd,before_save=ready,
+                    running=not stopped,stopped=stopped,**kw)
+            finally:
+                os.close(fd)
+                if w is not None: os.close(w)
+        with ExitStack() as stack:
+            def mock(name,**kw): return stack.enter_context(patch(name,**kw))
+            mock("sys.platform",new="freebsd15"); mock("os.geteuid",return_value=0)
+            mock("voice_ipfw_adapter.require_lifecycle_lock")
+            mock("auto_detect_original_lock_handoff.assert_inherited_config_fd")
+            mock("shared_apply_operation.SharedApplyOperation",return_value=SimpleNamespace(read=lambda:current[0]))
+            mock("shared_apply_operation.committed_owner",return_value=old)
+            pin=mock("shared_apply_operation.committed_manifest",return_value={"schema":1})
+            mock("auto_detect_destination_commit._bound_found_queue_scope",side_effect=lambda fd:nullcontext())
+            empty=mock("neutral_schema3_quiescent_preimage._safe_empty_directory")
+            prepare=mock("auto_detect_effective_known.prepare_native_found_intent")
+            bind=mock("neutral_shared_apply_source_gate.native_bind_found_prepared_fd9",return_value=(witness,None))
+            prefix=mock("neutral_shared_apply_source_gate._begin_native_running_found_prepared_fd9",side_effect=begin)
+            run=mock("auto_detect_destination_commit._run_running_found_activation_locked",side_effect=activate)
+            legacy=mock("auto_detect_destination_commit.shared_apply_bound_found_files_original_fd9")
+            for frame,kw in ((raw.replace(b"\0list\0",b"\0auto\0"),{}),(raw,{"queue_fd":3})):
+                with self.assertRaises(RuntimeError): invoke(frame,**kw)
+            pin.return_value={"schema":2}
+            with self.assertRaises(RuntimeError): invoke(raw)
+            pin.return_value={"schema":1}
+            empty.side_effect=RuntimeError("idle producer not empty")
+            with self.assertRaises(RuntimeError): invoke(raw)
+            empty.side_effect=None
+            prepare.assert_not_called(); bind.assert_not_called(); run.assert_not_called()
+            self.assertEqual(invoke(raw),saved)
+            prepare.assert_called_once_with(operation,4,candidate,runtime_mode="1",base_digest=base,running_only=True)
+            bind.assert_called_once_with(operation,raw,4,config_digest=base)
+            prefix.assert_called_once_with(witness,4,config_digest=base)
+            self.assertEqual(callbacks,["ready"]); legacy.assert_not_called()
+            current[0]=initial; bind.side_effect=RuntimeError("sealed source refused")
+            with self.assertRaises(RuntimeError): invoke(raw)
+            self.assertEqual(run.call_count,1); legacy.assert_not_called()
+            bind.side_effect=None; bind.return_value=(witness,None)
+            def stopped_prefix(w, fd, *, config_digest, before_save):
+                self.assertEqual((w,fd,config_digest),(witness,4,base))
+                current[0]=saved; before_save(); return saved,object()
+            stopped_join=mock("neutral_shared_apply_source_gate._begin_native_stopped_found_prepared_fd9",
+                side_effect=stopped_prefix)
+            current[0]=initial
+            self.assertEqual(invoke(raw,stopped=True),saved)
+            self.assertEqual(prepare.call_args.kwargs,{"runtime_mode":"1","base_digest":base,"stopped_only":True})
+            stopped_join.assert_called_once_with(witness,4,config_digest=base,before_save=ready)
+            self.assertEqual(callbacks,["ready","ready"])
+            self.assertEqual(run.call_count,1); legacy.assert_not_called()
+            current[0]=initial; stopped_join.side_effect=RuntimeError("STOPPED proof refused")
+            with self.assertRaises(RuntimeError): invoke(raw,stopped=True)
+            self.assertEqual(run.call_count,1); legacy.assert_not_called()
+            with self.assertRaises(RuntimeError): invoke(raw,stopped=True,queue_fd=3)
+
     def test_found_pristine_recovery_has_no_portable_or_cli_entry(self):
         # The first true cold terminal writer must remain import-only until
         # the original PHP Config model/FD9/P2 handoff has native acceptance.
@@ -817,6 +983,7 @@ class EffectiveKnownTests(unittest.TestCase):
             manual, remove, active=active, owned_root=self.root,
             owner_uid=self.uid, attest=lambda: proof)
         self.assertEqual(preview["status"], "read-only-live-after-images")
+        self.assertEqual(preview["owner_schema"], 2)
         self.assertEqual(preview["changed"], ["youtube"])
         self.assertEqual(preview["files"]["youtube"]["after_sha256"],
                          hashlib.sha256(manual["youtube"].encode()).hexdigest())
@@ -881,6 +1048,7 @@ class EffectiveKnownTests(unittest.TestCase):
         preview = preview_live_known_after_readonly(
             manual, effects, active=active, owned_root=self.root,
             owner_uid=self.uid, attest=lambda: proof)
+        self.assertEqual(preview["owner_schema"], 3)
         self.assertEqual(preview["changed"], ["youtube", "user"])
         self.assertEqual(
             preview["files"]["youtube"]["after_sha256"],

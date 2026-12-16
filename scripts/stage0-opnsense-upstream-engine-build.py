@@ -84,7 +84,7 @@ def build(root):
     checked(['/usr/local/bin/git', '-C', str(source), 'checkout', '--quiet', '--detach', 'FETCH_HEAD'])
     sha = checked(['/usr/local/bin/git', '-C', str(source), 'rev-parse', 'HEAD'])
     need(sha == PIN, 'FETCHED_SOURCE_PIN_MISMATCH')
-    checked(['/usr/local/bin/gmake', '-C', str(source), 'bsd', 'LUA_JIT=0', 'LUA_VER=5.4'],
+    checked(['/usr/bin/make', '-C', str(source), 'all', 'LUA_JIT=1'],
             timeout=240)
     engine = source / 'binaries/my/dvtws2'
     need(engine.exists(), 'UPSTREAM_BUILD_DID_NOT_PRODUCE_DVTWS2')

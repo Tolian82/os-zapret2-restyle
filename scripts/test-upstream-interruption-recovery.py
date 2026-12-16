@@ -131,18 +131,18 @@ exec "$@"
         script(self.configctl, 'printf "OK\\n"\n')
         script(self.service, r"""
 case "$1" in
-    status|strategy-lab-status)
+    status|upstream-service-status)
         case "$(cat "$TEST_SERVICE_STATE")" in
             running) exit 0 ;;
             stopped) exit 1 ;;
             *) exit 2 ;;
         esac
         ;;
-    strategy-lab-stop)
+    upstream-service-stop)
         echo STOP >> "$TEST_NATIVE_EVENTS"
         printf 'stopped\n' > "$TEST_SERVICE_STATE"
         ;;
-    strategy-lab-start)
+    upstream-service-start)
         echo START >> "$TEST_NATIVE_EVENTS"
         printf 'running\n' > "$TEST_SERVICE_STATE"
         if [ "$TEST_CUT_POINT" = start ] &&

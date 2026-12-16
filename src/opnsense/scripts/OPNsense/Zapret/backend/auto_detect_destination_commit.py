@@ -16,6 +16,7 @@ from pathlib import Path
 import re
 import secrets
 import stat
+import subprocess
 
 from auto_detect_epoch_receipts import EpochReceipts, ReceiptRefused, _canonical, _read, _sync, _write_once, _directory
 from auto_detect_queue import DurableInbox
@@ -51,9 +52,9 @@ def _target(path: Path, uid: int, *, links: int = 1) -> tuple[bytes, os.stat_res
             b = os.fstat(fd)
         finally:
             os.close(fd)
-        identity = lambda x: (*_file_identity(x), x.st_mode, x.st_nlink)
-        if (identity(st) != identity(a) or identity(a) != identity(b) or
-                identity(b) != identity(path.lstat()) or len(data) != st.st_size):
+        identity = _target_identity(st)
+        if (identity != _target_identity(a) or identity != _target_identity(b) or
+                identity != _target_identity(path.lstat()) or len(data) != st.st_size):
             raise DestinationRefused("destination_changed_during_read")
         data.decode("utf-8")
         return data, st
@@ -89,6 +90,10 @@ def _file_identity(st: os.stat_result) -> tuple:
     return st.st_dev, st.st_ino, st.st_ctime_ns, st.st_mtime_ns, st.st_size
 
 
+def _target_identity(st: os.stat_result) -> tuple:
+    return (*_file_identity(st), st.st_mode, st.st_uid, st.st_gid, st.st_nlink)
+
+
 def _stage_pin(st: os.stat_result, data: bytes) -> dict:
     return {"device": st.st_dev, "inode": st.st_ino, "mtime_ns": st.st_mtime_ns,
             "size": st.st_size, "sha256": _sha(data)}
@@ -111,11 +116,13 @@ def _replace(path: Path, current: bytes, expected: bytes, uid: int, *,
     """One protected same-directory replace after read-side CAS under GUI lock."""
     now, st = _target(path, uid)
     if now != current or (expected_identity is not None and
-                          _file_identity(st) != expected_identity):
+                          expected_identity not in (_file_identity(st), _target_identity(st))):
         raise DestinationRefused("destination_conflict_with_gui")
     temp = path.parent / (".auto-detect-" + secrets.token_hex(16) + ".tmp")
     fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    created = None
     try:
+        created = os.fstat(fd)
         os.fchown(fd, st.st_uid, st.st_gid)
         os.fchmod(fd, stat.S_IMODE(st.st_mode))
         data = memoryview(expected)
@@ -125,55 +132,62 @@ def _replace(path: Path, current: bytes, expected: bytes, uid: int, *,
                 raise DestinationRefused("short_destination_write")
             data = data[n:]
         os.fsync(fd)
-    finally:
-        os.close(fd)
-    # The original FD9 WAL can persist the just-fsynced private inode
-    # BEFORE the first rename. Ordinary GUI/P2 writers pass no stage_fn.
-    # The stage callback must be INSIDE the cleanup scope: a refused journal
-    # fsync must never leave unowned private .auto-detect-* temp artifacts.
-    try:
+        written = os.fstat(fd)
+
         # Upstream v1.0.7 compares mtime+size, NOT inode or content SHA.
         # Check the actual fsynced staged inode, before its atomic rename.
         # A same-signature replacement is not proof of a native hot reload.
         staged_bytes, staged_stat = _target(temp, uid)
-        if staged_bytes != expected:
+        staged_identity = _target_identity(written)
+        if staged_bytes != expected or _target_identity(staged_stat) != staged_identity:
             raise DestinationRefused("original_staged_temp_changed")
         if (current != expected and
                 not _native_list_modification_visible(st, staged_stat)):
             raise DestinationRefused("native_list_reload_signature_unchanged")
         if stage_fn is not None:
-            stage_fn("ready", temp, expected)
-        # Writers that ignore the shared GUI lock are not trusted. Recheck
-        # before replace against the actual original inode identity.
-        again, check = _target(path, uid)
-        preimage = _file_identity(st)
-        observed = _file_identity(check)
-        if again != current or observed != preimage:
-            # The same inode and identical content can still be modified
-            # in place by a foreign writer during temporary inode creation.
-            # Never replace such a file or discard a new minute finding.
-            raise DestinationRefused("destination_conflict_with_gui")
-        if stage_fn is not None:
-            staged, _ = _target(temp, uid)
-            if staged != expected:
+            # Persist the inode observed through the writer's own descriptor.
+            stage_fn("ready", temp, expected, written)
+            staged_bytes, staged_stat = _target(temp, uid)
+            if staged_bytes != expected or _target_identity(staged_stat) != staged_identity:
                 raise DestinationRefused("original_staged_temp_changed")
+
+        # Recheck the destination at the rename boundary after stage fsync.
+        again, check = _target(path, uid)
+        if again != current or _target_identity(check) != _target_identity(st):
+            raise DestinationRefused("destination_conflict_with_gui")
+        if _target_identity(temp.lstat()) != staged_identity:
+            raise DestinationRefused("original_staged_temp_changed")
         os.replace(temp, path)
         _sync(path.parent)
         if stage_fn is not None:
-            stage_fn("installed", path, expected)
+            installed, installed_stat = _target(path, uid)
+            if installed != expected or not os.path.samestat(installed_stat, written):
+                raise DestinationRefused("original_staged_inode_changed_at_rename")
+            stage_fn("installed", path, installed, installed_stat)
     finally:
-        if temp.exists():
-            temp.unlink()
-            _sync(path.parent)
+        # Keep the original inode open until cleanup so its number cannot
+        # be recycled for another file at the temporary path.
+        try:
+            try:
+                current_temp = temp.lstat()
+            except FileNotFoundError:
+                pass
+            else:
+                if created is not None and os.path.samestat(created, current_temp):
+                    temp.unlink()
+                    _sync(path.parent)
+        finally:
+            os.close(fd)
 
 
 
 @contextmanager
-def exclusive_destination_lock(gui_lock: Path, owner_uid: int):
+def exclusive_destination_lock(gui_lock: Path, owner_uid: int, *, existing_only: bool = False):
     """Shared native root flock for GUI save/read and P2k4 destination writes.
 
     This lock is intentionally independent of queue/FD9/Config locks; GUI
     edits neither assume nor acquire authority to mutate config.xml.
+    existing_only is the detached noncreating observation of this same flock.
     """
     path = Path(gui_lock)
     if not path.is_absolute():
@@ -182,7 +196,8 @@ def exclusive_destination_lock(gui_lock: Path, owner_uid: int):
     if (not stat.S_ISDIR(parent.st_mode) or parent.st_uid != owner_uid
             or parent.st_mode & 0o022):
         raise DestinationRefused("unsafe_gui_lock_directory")
-    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    flags = os.O_RDONLY if existing_only else os.O_RDWR | os.O_CREAT
+    fd = os.open(path, flags | os.O_NOFOLLOW, 0o600)
     try:
         st = os.fstat(fd)
         name = path.lstat()
@@ -195,11 +210,73 @@ def exclusive_destination_lock(gui_lock: Path, owner_uid: int):
         except BlockingIOError:
             raise DestinationRefused("gui_writer_busy") from None
         try:
-            yield
+            def identity(info):
+                return (info.st_dev, info.st_ino, info.st_uid, info.st_mode,
+                        info.st_nlink, info.st_mtime_ns, info.st_ctime_ns)
+            if existing_only and identity(st) != identity(path.lstat()):
+                raise DestinationRefused("unsafe_gui_lock")
+            yield fd
+            if existing_only and (identity(st) != identity(path.lstat()) or
+                                  identity(st) != identity(os.fstat(fd))):
+                raise DestinationRefused("unsafe_gui_lock")
         finally:
             fcntl.flock(fd, fcntl.LOCK_UN)
     finally:
         os.close(fd)
+
+
+def _assert_inherited_destination_fd(fd: int, path: Path, owner_uid: int) -> None:
+    """Borrow the same original P2 open description; never unlock it.
+
+    This is an ownership observation, not an admission or another writer.
+    The synchronous parent must retain exclusive_destination_lock throughout.
+    """
+    if type(fd) is not int or fd < 3 or not Path(path).is_absolute():
+        raise DestinationRefused("invalid_inherited_gui_fd")
+    try:
+        path = Path(path)
+        parent = path.parent.lstat()
+        named, held = path.lstat(), os.fstat(fd)
+        if (not stat.S_ISDIR(parent.st_mode) or parent.st_uid != owner_uid or
+                parent.st_mode & 0o022 or not stat.S_ISREG(named.st_mode) or
+                named.st_uid != owner_uid or stat.S_IMODE(named.st_mode) != 0o600 or
+                named.st_nlink != 1 or _target_identity(named) != _target_identity(held)):
+            raise DestinationRefused("inherited_gui_inode_mismatch")
+        separate = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+        try:
+            if _target_identity(os.fstat(separate)) != _target_identity(named):
+                raise DestinationRefused("inherited_gui_inode_mismatch")
+            try:
+                fcntl.flock(separate, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                pass
+            else:
+                fcntl.flock(separate, fcntl.LOCK_UN)
+                raise DestinationRefused("inherited_gui_was_not_locked")
+        finally:
+            os.close(separate)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise DestinationRefused("foreign_gui_open_description") from None
+        if (_target_identity(path.lstat()) != _target_identity(named) or
+                _target_identity(os.fstat(fd)) != _target_identity(named)):
+            raise DestinationRefused("inherited_gui_inode_changed")
+    except OSError as exc:
+        raise DestinationRefused("inherited_gui_fd_unavailable") from exc
+
+
+@contextmanager
+def _original_destination_scope(path: Path, owner_uid: int, borrowed: int | None,
+                                *, existing_only: bool = False):
+    if borrowed is None:
+        with exclusive_destination_lock(path, owner_uid, **(
+                {"existing_only": True} if existing_only else {})) as fd:
+            yield fd
+    else:
+        _assert_inherited_destination_fd(borrowed, path, owner_uid)
+        yield borrowed
+        _assert_inherited_destination_fd(borrowed, path, owner_uid)
 
 
 def _original_third_source_plan_fields(
@@ -836,7 +913,8 @@ def qualified_destination_plan(folder: Path, intent: dict, uid: int,
     journal = folder / "destination"
     _directory(journal, uid)
     names = set(os.listdir(journal))
-    if names - {"plan.json", "checkpoint.json"} or "plan.json" not in names:
+    from original_p1_inode_barrier import RECEIPTS
+    if names - ({"plan.json", "checkpoint.json"} | RECEIPTS) or "plan.json" not in names:
         raise DestinationRefused("missing_or_foreign_destination_plan")
     plan_raw = _read(journal / "plan.json", uid)
     try:
@@ -844,9 +922,13 @@ def qualified_destination_plan(folder: Path, intent: dict, uid: int,
     except (ValueError, UnicodeError) as exc:
         raise DestinationRefused("corrupt_destination_plan") from exc
     expected = _original_source_plan_fields(folder, intent, uid)
+    permitted = (set(expected) | {"writes"}, set(expected) | {"writes", "live"},
+                 set(expected) | {"writes", "live", "barrier_v1"})
     if (not isinstance(plan, dict) or
-            set(plan) not in (set(expected) | {"writes"},
-                             set(expected) | {"writes", "live"}) or
+            set(plan) not in permitted or
+            ("barrier_v1" in plan and
+             (plan["barrier_v1"] is not True or plan.get("schema") != 3 or
+              not plan.get("live"))) or
             any(plan.get(k) != v for k, v in expected.items()) or
             not isinstance(plan.get("writes"), dict) or
             len(plan["writes"]) > 16 or
@@ -914,6 +996,15 @@ def qualified_destination_plan(folder: Path, intent: dict, uid: int,
                         any(row["before_" + key] != before[key] for key in (
                             "device", "inode", "ctime_ns", "mtime_ns", "size"))):
                     raise DestinationRefused("running_late_plan_preimage_not_original_source")
+    # The only optional extra records are write-once phases *inside* this
+    # original destination WAL. Their inode and source bindings are checked
+    # on every plan/ACK reader; foreign receipts cannot silently pass.
+    from original_p1_inode_barrier import load as p1_barrier_load, P1BarrierRefused
+    try:
+        p1_barrier_load(journal, plan, plan_raw, uid,
+                        checkpoint="checkpoint.json" in names)
+    except P1BarrierRefused as exc:
+        raise DestinationRefused("original_p1_barrier_wal_invalid") from exc
     return plan, plan_raw
 
 
@@ -940,11 +1031,15 @@ class DestinationCommit:
             raise DestinationRefused("unqualified_destination_mapping")
 
     @contextmanager
-    def exclusive_targets(self):
-        """Lock the P1 snapshot and P2k2b CAS under the same root flock."""
+    def exclusive_targets(self, *, existing_only: bool = False):
+        """Lock the P1 snapshot and P2k2b CAS under the same root flock.
+
+        Detached observation uses the existing lock without creating a file.
+        """
         if getattr(self, "_gui_held", False):
             raise DestinationRefused("gui_lock_already_held")
-        with exclusive_destination_lock(self.gui_lock, self.receipts.uid):
+        with exclusive_destination_lock(self.gui_lock, self.receipts.uid,
+                                        existing_only=existing_only):
             self._gui_held = True
             try:
                 yield self
@@ -955,6 +1050,13 @@ class DestinationCommit:
                        effects: dict, *, live: dict | None = None) -> dict:
         if not getattr(self, "_gui_held", False):
             raise DestinationRefused("gui_lock_required")
+        # CI-only in-memory proof of P1 metadata already read by this writer.
+        # No extra filesystem access and no P1/CAS/ACK authority.
+        from auto_detect_original_lock_handoff import _s13_ci_diag_enabled
+        s13_p1 = (_s13_ci_diag_enabled() and
+                  os.environ.get("ZAPRET2_S13_C3_TYPED_DIAGNOSTIC") == "2")
+        if s13_p1:
+            self._s13_c3_post_p1_pins = {}
         source = _original_source_plan_fields(folder, intent, self.receipts.uid)
         if source["schema"] == 3:
             # Schema3 MUST provide an exact live-managed preimage plan even
@@ -985,7 +1087,8 @@ class DestinationCommit:
             _sync(folder)
         _directory(journal, self.receipts.uid)
         names = set(os.listdir(journal))
-        if names - {"plan.json", "checkpoint.json"}:
+        from original_p1_inode_barrier import RECEIPTS
+        if names - ({"plan.json", "checkpoint.json"} | RECEIPTS):
             raise DestinationRefused("foreign_destination_receipts")
         plan_path, checkpoint_path = journal / "plan.json", journal / "checkpoint.json"
         if "plan.json" not in names:
@@ -1024,6 +1127,11 @@ class DestinationCommit:
             plan = {**source, "writes": writes}
             if live is not None:
                 plan["live"] = live_rows
+                if source["schema"] == 3 and live_rows:
+                    # Durable original plan BEFORE any staged inode/scratch.
+                    # Old completed schema-3 checkpoints stay readable;
+                    # incomplete old plans cannot gain an unpinned barrier.
+                    plan["barrier_v1"] = True
             _write_once(journal, "plan.json", _canonical(plan), self.receipts.uid)
         plan, plan_raw = qualified_destination_plan(
             folder, intent, self.receipts.uid, targets=self.targets)
@@ -1095,13 +1203,34 @@ class DestinationCommit:
         for path, current, new, identity in todo:
             _replace(path, current, new, self.receipts.uid,
                      expected_identity=identity)
-        for path, current, new, identity in live_todo:
-            _replace(path, current, new, self.receipts.uid,
-                     expected_identity=identity)
-        for row in sealed_live.values():
-            current, _ = _target(Path(row["path"]), self.receipts.uid)
+        if plan.get("barrier_v1") is True:
+            from original_p1_inode_barrier import apply as p1_barrier_apply, P1BarrierRefused
+            before_rows = {str(path): current for path, current, _, _ in live_todo}
+            for name, row in sorted(sealed_live.items()):
+                if live is None or name not in live:
+                    raise DestinationRefused("original_p1_barrier_live_after_missing")
+                try:
+                    p1_barrier_apply(journal, plan, plan_raw, name, row,
+                                     before_rows.get(row["path"]), live[name]["after"],
+                                     self.receipts.uid)
+                except (P1BarrierRefused, OSError) as exc:
+                    raise DestinationRefused("original_p1_barrier_refused") from exc
+        else:
+            if source["schema"] == 3 and sealed_live:
+                # A pre-upgrade incomplete original P1 has no durable ready
+                # barrier pin: never silently reinterpret it or issue ACK.
+                raise DestinationRefused("original_p1_unbound_legacy_partial")
+            for path, current, new, identity in live_todo:
+                _replace(path, current, new, self.receipts.uid,
+                         expected_identity=identity)
+        s13_postimage = {}
+        for name, row in sealed_live.items():
+            current, installed = _target(Path(row["path"]), self.receipts.uid)
             if _sha(current) != row["after"]:
                 raise DestinationRefused("live_managed_postimage_not_installed")
+            if s13_p1:
+                s13_postimage[name] = (_file_identity(installed),
+                                       installed.st_atime_ns)
         checkpoint = {"schema": 1, "kind": "destination-and-cursor-committed",
                       "generation": source["generation"], "pending_name": source["pending_name"],
                       "plan_sha256": _sha(plan_raw),
@@ -1110,6 +1239,8 @@ class DestinationCommit:
                       "committed_cursor_sha256": source["debug_end_sha256"],
                       "ack_authorized": False}
         _write_once(journal, "checkpoint.json", _canonical(checkpoint), self.receipts.uid)
+        if s13_p1:
+            self._s13_c3_post_p1_pins = s13_postimage
         return checkpoint
 
 
@@ -1320,13 +1451,15 @@ def _locked_shared_found_replace(rows: dict, targets: dict, *, uid: int,
     own_written_inodes = {}
     ready_pins = {}
 
-    def file_stage(name: str, phase: str, target: Path, contents: bytes) -> None:
+    def file_stage(name: str, phase: str, target: Path, contents: bytes,
+                   observed_stat: os.stat_result | None = None) -> None:
         if stage_fn is None:
             return
-        observed, st = _target(target, uid)
-        if observed != contents:
-            raise DestinationRefused("original_staged_inode_content_changed")
-        pin = _stage_pin(st, contents)
+        if observed_stat is None:
+            observed, observed_stat = _target(target, uid)
+            if observed != contents:
+                raise DestinationRefused("original_staged_inode_content_changed")
+        pin = _stage_pin(observed_stat, contents)
         if phase == "ready":
             if name in ready_pins:
                 raise DestinationRefused("duplicate_original_staged_inode")
@@ -1374,8 +1507,8 @@ def _locked_shared_found_replace(rows: dict, targets: dict, *, uid: int,
                 if stage_fn is not None and replace_fn is None:
                     replace(path, before, after, uid,
                             expected_identity=batch[name][2],
-                            stage_fn=lambda phase, item, contents, n=name:
-                                file_stage(n, phase, item, contents))
+                            stage_fn=lambda phase, item, contents, info, n=name:
+                                file_stage(n, phase, item, contents, info))
                 else:
                     replace(path, before, after, uid)
             actual, st = _target(path, uid)
@@ -1499,7 +1632,7 @@ def _locked_shared_found_replace(rows: dict, targets: dict, *, uid: int,
 def _locked_shared_found_apply_journal(rows: dict, targets: dict, *,
                                        store, detail: dict, plan_bytes: bytes,
                                        uid: int, attest, replace_fn=None,
-                                       create_fn=None) -> dict:
+                                       create_fn=None, bound_attest=None) -> dict:
     """Original common WAL -> existing three-file CAS -> common WAL.
 
     Import-only. Caller MUST hold FD9 + original Config lock + original P2
@@ -1528,11 +1661,17 @@ def _locked_shared_found_apply_journal(rows: dict, targets: dict, *,
         raise DestinationRefused("shared_found_plan_or_file_rows_mismatch")
     _qualified_shared_found_batch(rows)
     before = store.read()
-    if (before is None or before["phase"] != "prepared" or
+    if (before is None or (before["phase"] != "prepared" and not (
+            before["phase"] == "activating" and (
+                ("running_predecessor" in before and callable(bound_attest)) or
+                ("stopped_predecessor" in before and
+                 type(bound_attest) is _StoppedFoundFileWitness)))) or
             before["detail"] != detail or "found" not in before or
             before["found"]["plan_sha256"] != _sha(plan_bytes)):
         raise DestinationRefused("shared_found_missing_original_prepared_intent")
-    store.advance_found_files("found-files-writing", detail, plan_bytes, attest)
+    bound_kwargs = {} if bound_attest is None else {"bound_attest": bound_attest}
+    store.advance_found_files("found-files-writing", detail, plan_bytes, attest,
+                              **bound_kwargs)
     # Original Config/P2 locks forbid any minute write interleaving.
     # A SIGKILL between renames leaves the journal in files-writing.
     def durable_file_stage(name: str, phase: str, pin: dict) -> None:
@@ -1540,7 +1679,8 @@ def _locked_shared_found_apply_journal(rows: dict, targets: dict, *,
             detail, plan_bytes, name, phase, pin,
             lambda stage, content, staged_name, staged_pin: (
                 staged_name == name and staged_pin == pin and
-                attest("found-stage-" + stage, content) is True))
+                attest("found-stage-" + stage, content) is True),
+            **bound_kwargs)
 
     result = _locked_shared_found_replace(
         rows, targets, uid=uid, replace_fn=replace_fn, create_fn=create_fn,
@@ -1562,7 +1702,7 @@ def _locked_shared_found_apply_journal(rows: dict, targets: dict, *,
             if observed != after or pin["status"] != "present" or identity != expected:
                 raise DestinationRefused("shared_found_writer_postimage_changed")
     store.advance_found_files("found-files-written", detail, plan_bytes,
-                              attest, post_images=post)
+                              attest, post_images=post, **bound_kwargs)
     return {**result, "journal_phase": "found-files-written",
             "config_committed": False, "commit_authorized": False}
 
@@ -1586,6 +1726,521 @@ def _found_temp(path: Path, pin: dict, uid: int, *, links: int = 1) -> Path | No
     if not _matches_stage(pin, data, info):
         raise DestinationRefused("foreign_found_temporary_inode")
     return temp
+
+
+def _managed_unchanged_found_rows(plan: dict) -> dict | None:
+    """Original P1 preview is validation-only iff ALL source bytes are unchanged.
+
+    Keep both original plan members in the sealed candidate. No Found source
+    is written, moved or acknowledged by the ordinary managed transaction.
+    """
+    if type(plan) is not dict:
+        raise DestinationRefused("managed_found_plan_invalid")
+    if "found_intent" not in plan and "found_batch" not in plan:
+        return None
+    intent = plan.get("found_intent")
+    if (plan.get("page") != "strategies" or plan.get("result") != "prepared" or
+            type(intent) is not dict or intent.get("commit_authorized") is not False or
+            not isinstance(plan.get("dependencies"), str) or
+            not SHA256.fullmatch(plan["dependencies"]) or
+            intent.get("config_revision") != plan["dependencies"]):
+        raise DestinationRefused("managed_found_plan_invalid")
+    verified = _qualified_shared_found_batch(plan.get("found_batch"))
+    if any(row[0] != row[1] for row in verified.values()):
+        raise DestinationRefused("managed_found_source_change_requires_original_wal")
+    return verified
+
+
+def _attest_managed_unchanged_found_locked(work: Path, seal: dict, uid: int) -> None:
+    """Original P2 lock already held by write, confirmation or recovery."""
+    from auto_detect_effective_known import _verify_planned_preimages_locked
+    from auto_detect_gui_hostlist import AUTO_HOSTLIST
+    from auto_detect_owned_sources import OWNED_ROOT
+
+    raw, _ = _target(work / "plan.json", uid)
+    if _sha(raw) != seal["sha256"]["plan.json"]:
+        raise DestinationRefused("managed_found_sealed_plan_changed")
+    verified = _managed_unchanged_found_rows(json.loads(raw))
+    if verified is not None:
+        _verify_planned_preimages_locked(verified,
+            {"youtube": OWNED_ROOT / "youtube.txt", "user": OWNED_ROOT / "user.txt",
+             "auto": AUTO_HOSTLIST}, owned_root=OWNED_ROOT, owner_uid=uid)
+
+
+def _managed_write_images(store, record: dict, name: str, parent: Path, *,
+                          learning_owned=None, learning_preimage=None) -> tuple:
+    """Read both sealed originals and prove a one-file complete release delta.
+
+    A learning preimage retains the old physical epoch; its before-bytes
+    are independently recompiled from the original locked P1 sources.
+    """
+    from neutral_effective_diff import _REF_FILE
+    from neutral_root_stage import verify_original_operation_pins
+    from shared_apply_seal import _release_hash, verify_seal
+
+    if store.read() != record or not _REF_FILE.fullmatch(name):
+        raise DestinationRefused("original_managed_owner_changed")
+    uid = store.owner
+    verify_original_operation_pins(record=record, parent=parent, owner_uid=uid)
+    old = parent / record["previous"]["id"]
+    new = parent / record["detail"]["id"]
+    relative = "managed/" + name
+    learning = "learning" in record.get("managed", {}) or learning_preimage is not None
+    if learning:
+        from shared_apply_operation import _managed_learning_receipt
+        from neutral_shared_apply_source_gate import _reconstruct_learning_single_edit_images
+        if (not callable(learning_owned) or record["manifest"]["schema"] != 2 or
+                record["previous_manifest"]["schema"] != 2 or
+                (learning_preimage is not None and
+                 (record.get("phase") != "prepared" or "managed" in record))):
+            raise DestinationRefused("original_managed_learning_source_required")
+        receipt = (learning_preimage if learning_preimage is not None else
+                   _managed_learning_receipt(record))
+        if receipt.name != name:
+            raise DestinationRefused("original_managed_learning_name_changed")
+        before, after = _reconstruct_learning_single_edit_images(previous=old, successor=new,
+            receipt=receipt, owned_known=learning_owned(), owner_uid=uid)
+        _, old_stat = _target(old / "release" / relative, uid)
+        wanted, new_stat = _target(new / "release" / relative, uid)
+        if wanted != after or _target_identity(new_stat) != receipt.candidate_identity:
+            raise DestinationRefused("original_managed_learning_candidate_changed")
+        return before, old_stat, after, new_stat, receipt.before_tree_sha256, receipt.after_tree_sha256
+    if (learning_owned is not None or record["manifest"]["schema"] != 1 or
+            record["previous_manifest"]["schema"] != 1):
+        raise DestinationRefused("original_managed_schema_required")
+    old_bytes, old_stat = _target(old / "release" / relative, uid)
+    new_bytes, new_stat = _target(new / "release" / relative, uid)
+    old_hash = verify_seal(old, owner=uid)["sha256"]["release"]
+    new_seal = verify_seal(new, owner=uid)
+    new_hash = new_seal["sha256"]["release"]
+    _attest_managed_unchanged_found_locked(new, new_seal, uid)
+    if (old_bytes == new_bytes or os.path.samestat(old_stat, new_stat) or
+            _release_hash(old / "release", uid, replacement=(
+                relative, _sha(old_bytes), _sha(new_bytes))) != new_hash):
+        raise DestinationRefused("original_managed_delta_requires_promotion")
+    return old_bytes, old_stat, new_bytes, new_stat, old_hash, new_hash
+
+
+def _managed_batch_images(store, record, names, parent):
+    """Prove the exact complete multi-file release delta from both seals."""
+    from neutral_effective_diff import _REF_FILE
+    from neutral_root_stage import verify_original_operation_pins
+    from shared_apply_seal import _release_hash, verify_seal
+
+    if (store.read() != record or names != tuple(sorted(set(names))) or
+            not 2 <= len(names) <= 5 or any(not _REF_FILE.fullmatch(n) for n in names)):
+        raise DestinationRefused("managed_batch_scope")
+    uid = store.owner
+    verify_original_operation_pins(record=record, parent=parent, owner_uid=uid)
+    old = parent / record["previous"]["id"]
+    new = parent / record["detail"]["id"]
+    old_hash = verify_seal(old, owner=uid)["sha256"]["release"]
+    new_seal = verify_seal(new, owner=uid)
+    _attest_managed_unchanged_found_locked(new, new_seal, uid)
+    images, changes = [], []
+    for name in names:
+        relative = "managed/" + name
+        before, old_stat = _target(old / "release" / relative, uid)
+        after, new_stat = _target(new / "release" / relative, uid)
+        if before == after or os.path.samestat(old_stat, new_stat):
+            raise DestinationRefused("managed_batch_source_alias")
+        images.append((before, old_stat, after, new_stat))
+        changes.append((relative, _sha(before), _sha(after)))
+    hashes = [old_hash] + [_release_hash(old / "release", uid, replacements=tuple(changes[:i]))
+                           for i in range(1, len(changes) + 1)]
+    if hashes[-1] != new_seal["sha256"]["release"]:
+        raise DestinationRefused("managed_batch_delta_requires_promotion")
+    return images, hashes
+
+
+def _managed_batch_row_images(store, record, index, parent):
+    from shared_apply_operation import _managed_batch_rows
+    batch = _managed_batch_rows(record)
+    names = tuple(row["name"] for row in batch["rows"])
+    images, hashes = _managed_batch_images(store, record, names, parent)
+    for row, (before, _, after, _) in zip(batch["rows"], images):
+        if (row["before_sha256"], row["after_sha256"]) != (_sha(before), _sha(after)):
+            raise DestinationRefused("managed_batch_sealed_image_changed")
+    return (*images[index], hashes[index], hashes[index + 1])
+
+
+def _managed_batch_observe_members(store, record, *, parent, active, except_index=None):
+    """Exact identity of every other member, not only a content digest."""
+    from shared_apply_operation import _managed_batch_rows
+    batch = _managed_batch_rows(record)
+    images, hashes = _managed_batch_images(store, record, tuple(r["name"] for r in batch["rows"]), parent)
+    for i, (row, (before, _, after, _)) in enumerate(zip(batch["rows"], images)):
+        if (_sha(before), _sha(after)) != (row["before_sha256"], row["after_sha256"]):
+            raise DestinationRefused("managed_batch_sealed_image_changed")
+        if i == except_index:
+            continue
+        data, info = _target(active / "managed" / row["name"], store.owner)
+        identity = list(_target_identity(info))
+        if row.get("restored") or "ready" not in row:
+            valid = data == before and (identity == row["before_identity"] or
+                "restore" in row and _matches_stage(row["restore"], data, info) and
+                identity[5:] == row["before_identity"][5:])
+        else:
+            valid = "installed" in row and data == after and identity == row["installed"]
+        if not valid:
+            raise DestinationRefused("managed_batch_member_changed")
+    return hashes
+
+
+def _write_bound_managed_batch_locked(store, record, preimages, *, parent, active, attest,
+                                      running_sha256):
+    """Same original writer, one WAL, all preimages pinned before first CAS."""
+    from shared_apply_seal import _release_hash, _stat
+    names = tuple(row[0] for row in preimages)
+    images, hashes = _managed_batch_images(store, record, names, parent)
+    _stat(active, store.owner, directory=True)
+    rows = []
+    identities = []
+    for preimage, (before, old_stat, after, new_stat) in zip(preimages, images):
+        name, old_sha, new_sha, old_id, new_id, live_id = preimage
+        current, info = _target(active / "managed" / name, store.owner)
+        if ((_sha(before), _sha(after)) != (old_sha, new_sha) or current != before or
+                (old_id, new_id, live_id) != tuple(map(_target_identity, (old_stat, new_stat, info)))):
+            raise DestinationRefused("managed_batch_preimage_changed")
+        identities.extend((old_id[:2], new_id[:2], live_id[:2]))
+        rows.append(dict(name=name, before_sha256=old_sha, after_sha256=new_sha,
+                         before_identity=list(live_id)))
+    if len(identities) != len(set(identities)) or _release_hash(active, store.owner) != hashes[0]:
+        raise DestinationRefused("managed_batch_preimage_alias_or_drift")
+    record = store._begin_managed_batch(record, rows, running_sha256, attest, shared_work_parent=parent)
+    for i, preimage in enumerate(preimages):
+        record = _write_bound_managed_file_locked(store, record, preimage, parent=parent,
+            active=active, attest=attest, batch_index=i)
+    _attest_bound_managed_installed_locked(store, record, parent=parent, active=active)
+    return record
+
+
+def _write_bound_managed_file_locked(store, record: dict, preimage, *,
+                                     parent: Path, active: Path, attest,
+                                     running_sha256: str | None = None, batch_index=None,
+                                     learning_owned=None, learning_epoch_sha256=None,
+                                     learning_ack_anchor=None) -> dict:
+    """One original FD9/Config/P2 replacement. Keep the Config save fenced."""
+    from shared_apply_seal import _release_hash, _stat
+    from managed_inode_barrier import (ManagedBarrierRefused, seed as barrier_seed,
+                                       finish as barrier_finish)
+
+    from neutral_shared_apply_source_gate import LearningSingleEditPreimage, _learning_owned_source_pins
+    from shared_apply_operation import _managed_learning_intent
+
+    learning = type(preimage) is LearningSingleEditPreimage
+    schema = 2 if learning else 1
+    if (record.get("phase") != ("prepared" if batch_index is None else "managed-writing") or "found" in record or
+            record.get("manifest", {}).get("schema") != schema or
+            record.get("previous_manifest", {}).get("schema") != schema or
+            record["detail"]["page"] != "strategies" or
+            (learning and (batch_index is not None or not callable(learning_owned))) or
+            (not learning and (learning_owned is not None or learning_epoch_sha256 is not None or
+                               learning_ack_anchor is not None))):
+        raise DestinationRefused("original_managed_prepared_required")
+    if learning:
+        row = _managed_learning_intent(record, preimage, running_sha256=running_sha256,
+                                       epoch_sha256=learning_epoch_sha256, ack_anchor=learning_ack_anchor)
+        name, old_sha, new_sha = preimage.name, preimage.before_sha256, preimage.after_sha256
+        new_identity, live_identity = preimage.candidate_identity, preimage.live_identity
+        images = _managed_write_images(store, record, name, parent,
+            learning_owned=learning_owned, learning_preimage=preimage)
+        old_identity = _target_identity(images[1])
+        physical_attest = attest
+        def attest():
+            return physical_attest() is True and _learning_owned_source_pins(learning_owned()) == preimage.owned_source_sha256
+    else:
+        name, old_sha, new_sha, old_identity, new_identity, live_identity = preimage
+    if batch_index is None and not learning:
+        images = _managed_write_images(store, record, name, parent)
+    elif batch_index is not None:
+        from shared_apply_operation import _managed_batch_rows
+        batch = _managed_batch_rows(record)
+        if batch["rollback"] or batch["rows"][batch_index]["name"] != name:
+            raise DestinationRefused("managed_batch_forward_scope")
+        _managed_batch_observe_members(store, record, parent=parent, active=active, except_index=batch_index)
+        images = _managed_batch_row_images(store, record, batch_index, parent)
+    content, old_stat, desired, new_stat, old_hash, new_hash = images
+    path = active / "managed" / name
+    uid = store.owner
+    _stat(active, uid, directory=True)
+    current, current_stat = _target(path, uid)
+    if (old_sha != _sha(content) or new_sha != _sha(desired) or current != content or
+            (old_identity, new_identity, live_identity) != tuple(map(_target_identity,
+                (old_stat, new_stat, current_stat))) or
+            len({identity[:2] for identity in (old_identity, new_identity, live_identity)}) != 3 or
+            _release_hash(active, uid) != old_hash):
+        raise DestinationRefused("original_managed_preimage_changed")
+    if not learning:
+        row = {"name": name, "before_sha256": old_sha, "after_sha256": new_sha,
+               "before_identity": list(live_identity)}
+        if running_sha256 is not None:
+            row["running_sha256"] = running_sha256
+    if batch_index is None:
+        record = store._checkpoint_managed_write(record, row, attest, shared_work_parent=parent)
+    elif row != batch["rows"][batch_index]:
+        raise DestinationRefused("managed_batch_forward_preimage_changed")
+
+    def current_row():
+        return record["managed"] if batch_index is None else _managed_batch_rows(record)["rows"][batch_index]
+
+    def checkpoint(key, value):
+        nonlocal record
+        if batch_index is None:
+            record = store._checkpoint_managed_write(record, {**current_row(), key: value},
+                                                     attest, shared_work_parent=parent)
+        else:
+            record = store._checkpoint_managed_batch(record, attest, shared_work_parent=parent,
+                                                       index=batch_index, key=key, value=value)
+
+    def stage(phase, item, data, info):
+        nonlocal record
+        if phase == "ready":
+            new_now, new_info = _target(parent / record["detail"]["id"] / "release" /
+                                       "managed" / name, uid)
+            if new_now != desired or _target_identity(new_info) != new_identity:
+                raise DestinationRefused("original_managed_candidate_changed")
+            checkpoint("ready", {**_stage_pin(info, data), "temp": item.name})
+            # Only the original durable ready.temp grants a scratch namespace.
+            # A crash between seed and pin persistence leaves unowned residue:
+            # cold recovery MUST refuse it, not guess deletion.
+            try:
+                pin = barrier_seed(active.parent, path.parent, item.name, uid)
+            except (ManagedBarrierRefused, OSError) as exc:
+                raise DestinationRefused("original_managed_barrier_seed_refused") from exc
+            checkpoint("barrier", pin)
+        else:
+            ready = current_row().get("ready")
+            barrier = current_row().get("barrier")
+            if not isinstance(ready, dict) or not isinstance(barrier, dict):
+                raise DestinationRefused("original_managed_barrier_wal_missing")
+            try:
+                barrier_finish(active.parent, path.parent, ready["temp"], uid, barrier)
+            except (ManagedBarrierRefused, OSError) as exc:
+                raise DestinationRefused("original_managed_barrier_finish_refused") from exc
+            # Barrier I/O must settle UFS ctime BEFORE the exact installed
+            # inode is pinned, on either UFS or ZFS WAL storage.
+            installed, installed_stat = _target(item, uid)
+            before_barrier = _target_identity(info)
+            after_barrier = _target_identity(installed_stat)
+            if (installed != desired or before_barrier[:2] != after_barrier[:2] or
+                    before_barrier[3:] != after_barrier[3:] or
+                    _release_hash(active, uid) != new_hash):
+                raise DestinationRefused("original_managed_after_release_changed")
+            if batch_index is not None:
+                _managed_batch_observe_members(store, record, parent=parent, active=active, except_index=batch_index)
+            checkpoint("installed", list(after_barrier))
+
+    _replace(path, content, desired, uid, stage_fn=stage, expected_identity=live_identity)
+    return record
+
+
+def _attest_bound_managed_installed_locked(store, record: dict, *, parent: Path,
+                                          active: Path, learning_owned=None) -> None:
+    from shared_apply_seal import _release_hash, _stat
+
+    row = record["managed"]
+    if "rows" in row:
+        from shared_apply_operation import _managed_config_ready
+        if not _managed_config_ready(record):
+            raise DestinationRefused("managed_batch_not_installed")
+        hashes = _managed_batch_observe_members(store, record, parent=parent, active=active)
+        if _release_hash(active, store.owner) != hashes[-1]:
+            raise DestinationRefused("managed_batch_installed_image_changed")
+        return
+    before, _, after, _, _, after_hash = _managed_write_images(store, record, row["name"], parent,
+                                                            learning_owned=learning_owned)
+    _stat(active, store.owner, directory=True)
+    current, info = _target(active / "managed" / row["name"], store.owner)
+    # Keep the original refusal and short-circuit order. Distinct source
+    # locations let the existing bounded M03 trace identify the failed proof
+    # without logging paths, bytes, digests, inode values or timestamps.
+    if current != after:
+        raise DestinationRefused("original_managed_installed_image_changed")
+    if (_sha(before), _sha(after)) != (row["before_sha256"], row["after_sha256"]):
+        raise DestinationRefused("original_managed_installed_image_changed")
+    identity = list(_target_identity(info))
+    installed = row["installed"]
+    if identity != installed:
+        if identity[:2] != installed[:2]:  # device / inode
+            raise DestinationRefused("original_managed_installed_image_changed")
+        if identity[2:3] != installed[2:3]:  # ctime_ns
+            raise DestinationRefused("original_managed_installed_image_changed")
+        if identity[3:4] != installed[3:4]:  # mtime_ns
+            raise DestinationRefused("original_managed_installed_image_changed")
+        if identity[4:5] != installed[4:5]:  # size
+            raise DestinationRefused("original_managed_installed_image_changed")
+        # Mode / uid / gid / links, or a noncanonical identity shape.
+        raise DestinationRefused("original_managed_installed_image_changed")
+    if _release_hash(active, store.owner) != after_hash:
+        raise DestinationRefused("original_managed_installed_image_changed")
+
+
+def _restore_bound_managed_batch_locked(store, record, *, parent, active, attest, saved_base):
+    from shared_apply_operation import _managed_batch_rows
+    from shared_apply_seal import _release_hash
+
+    batch = _managed_batch_rows(record)
+    if not batch["rollback"]:
+        record = store._checkpoint_managed_batch(record, attest, shared_work_parent=parent,
+                                                  saved_base=saved_base, rollback=True)
+    for i in reversed(range(len(batch["rows"]))):
+        row = _managed_batch_rows(record)["rows"][i]
+        if row.get("restored"):
+            continue
+        if "ready" not in row:
+            # Never started: no rename or scratch ownership. Validate this
+            # exact original inode; partial earlier member is handled next.
+            before, _, _, _, _, _ = _managed_batch_row_images(store, record, i, parent)
+            raw, info = _target(active / "managed" / row["name"], store.owner)
+            if raw != before or list(_target_identity(info)) != row["before_identity"]:
+                raise DestinationRefused("managed_batch_untouched_changed")
+            record = store._checkpoint_managed_batch(record, attest, shared_work_parent=parent,
+                saved_base=saved_base, index=i, key="restored", value=True)
+        else:
+            record = _restore_bound_managed_file_locked(store, record, parent=parent,
+                active=active, attest=attest, saved_base=saved_base, batch_index=i)
+
+    def restored():
+        hashes = _managed_batch_observe_members(store, record, parent=parent, active=active)
+        return attest() is True and _release_hash(active, store.owner) == hashes[0]
+
+    return store._checkpoint_managed_batch(record, restored, shared_work_parent=parent,
+                                           saved_base=saved_base, finish=True)
+
+
+def _restore_bound_managed_file_locked(store, record: dict, *, parent: Path,
+                                       active: Path, attest, saved_base: str | None = None,
+                                       batch_index=None, learning_owned=None) -> dict:
+    """Restore one interrupted CAS with the previous Config established."""
+    from shared_apply_operation import MANAGED_WRITING, _managed_restore_has_base
+    from shared_apply_seal import _release_hash, _stat
+
+    allowed = (record.get("phase") == MANAGED_WRITING if saved_base is None
+               else _managed_restore_has_base(record, saved_base))
+    if not allowed or store.read() != record or attest() is not True:
+        raise DestinationRefused("original_managed_restore_owner_required")
+    row = record["managed"]
+    if "learning" in row:
+        from shared_apply_operation import _managed_learning_receipt
+        from neutral_shared_apply_source_gate import _learning_owned_source_pins
+        if batch_index is not None or not callable(learning_owned):
+            raise DestinationRefused("original_managed_learning_restore_scope")
+        receipt = _managed_learning_receipt(record)
+        physical_attest = attest
+        def attest():
+            return physical_attest() is True and _learning_owned_source_pins(learning_owned()) == receipt.owned_source_sha256
+        if attest() is not True:
+            raise DestinationRefused("original_managed_learning_restore_source_changed")
+    elif learning_owned is not None:
+        raise DestinationRefused("original_managed_learning_restore_scope")
+    if "rows" in row and batch_index is None:
+        return _restore_bound_managed_batch_locked(store, record, parent=parent, active=active,
+                                                   attest=attest, saved_base=saved_base)
+    if batch_index is None:
+        name = row["name"]
+        images = _managed_write_images(store, record, name, parent, learning_owned=learning_owned)
+    else:
+        from shared_apply_operation import _managed_batch_rows
+        row = _managed_batch_rows(record)["rows"][batch_index]
+        name = row["name"]
+        _managed_batch_observe_members(store, record, parent=parent, active=active, except_index=batch_index)
+        images = _managed_batch_row_images(store, record, batch_index, parent)
+    before, _, after, _, old_hash, new_hash = images
+    if (row["before_sha256"], row["after_sha256"]) != (_sha(before), _sha(after)):
+        raise DestinationRefused("original_managed_restore_sources_changed")
+    path = active / "managed" / name
+    uid = store.owner
+    _stat(active, uid, directory=True)
+
+    def observe():
+        raw, info = _target(path, uid)
+        identity = list(_target_identity(info))
+        if raw == before and (identity == row["before_identity"] or
+                "restore" in row and _matches_stage(row["restore"], raw, info) and
+                identity[5:] == row["before_identity"][5:]):
+            return "before", identity
+        if (raw == after and "ready" in row and _matches_stage(row["ready"], raw, info) and
+                identity[5:] == row["before_identity"][5:] and
+                ("installed" not in row or identity == row["installed"])):
+            return "after", identity
+        raise DestinationRefused("original_managed_restore_foreign_image")
+
+    # The scratch is outside the sealed active release and must be resolved
+    # under the original WAL owner before any managed-file rollback. Never
+    # remove a same-name object without its original durable inode pin.
+    from managed_inode_barrier import ManagedBarrierRefused, recover as barrier_recover
+
+    state, identity = observe()
+    if "learning" in row and "ready" not in row:
+        if state != "before" or _release_hash(active, uid) != old_hash:
+            raise DestinationRefused("original_managed_learning_intent_preimage_changed")
+        return store._checkpoint_managed_write(record, None,
+            lambda: attest() is True and observe() == (state, identity) and
+                    _release_hash(active, uid) == old_hash, shared_work_parent=parent)
+    if state == "after" and "installed" not in row:
+        # The original forward rename may have left a UFS deferred ctime
+        # update. Complete the exact installed vnode + directory fsync
+        # BEFORE writing the rollback "restore" WAL checkpoint. Never
+        # rebaseline an installed WAL ctime: that pin does not exist in
+        # this pre-installed interruption window.
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+            try:
+                if list(_target_identity(os.fstat(fd))) != identity:
+                    raise DestinationRefused("original_managed_restore_preimage_changed")
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            _sync(path.parent)
+        except OSError as exc:
+            raise DestinationRefused("original_managed_restore_presync_refused") from exc
+        checked_state, checked_identity = observe()
+        if (checked_state != state or checked_identity[:2] != identity[:2] or
+                checked_identity[3:] != identity[3:]):
+            raise DestinationRefused("original_managed_restore_preimage_changed")
+        state, identity = checked_state, checked_identity
+    try:
+        barrier_recover(active.parent, path.parent, row["ready"]["temp"], uid,
+                        row.get("barrier"))
+    except (ManagedBarrierRefused, OSError) as exc:
+        raise DestinationRefused("original_managed_barrier_recovery_refused") from exc
+    # UFS may finalize metadata while completing the file-system-local
+    # barrier. Do not retain a pre-cleanup ctime identity as rollback proof.
+    state, identity = observe()
+    temps = [_found_temp(path, row[k], uid) for k in ("ready", "restore") if k in row]
+    for temp in temps:
+        if temp is not None:
+            temp.unlink()
+            _sync(temp.parent)
+    if (observe() != (state, identity) or
+            _release_hash(active, uid) != (old_hash if state == "before" else new_hash)):
+        raise DestinationRefused("original_managed_restore_release_changed")
+    if state == "after":
+        def stage(phase, item, data, info):
+            nonlocal record, row
+            if phase == "ready":
+                row = {**row, "restore": {**_stage_pin(info, data), "temp": item.name}}
+                if batch_index is None:
+                    record = store._checkpoint_managed_write(record, row, attest,
+                        shared_work_parent=parent, saved_base=saved_base)
+                else:
+                    record = store._checkpoint_managed_batch(record, attest, shared_work_parent=parent,
+                        saved_base=saved_base, index=batch_index, key="restore", value=row["restore"])
+
+        _replace(path, after, before, uid, stage_fn=stage, expected_identity=tuple(identity))
+
+    # Recovery may itself resume after rename but before directory fsync.
+    _sync(path.parent)
+
+    def restored():
+        return attest() is True and observe()[0] == "before" and _release_hash(active, uid) == old_hash
+
+    if batch_index is not None:
+        return store._checkpoint_managed_batch(record, restored, shared_work_parent=parent,
+            saved_base=saved_base, index=batch_index, key="restored", value=True)
+    return store._checkpoint_managed_write(record, None, restored, shared_work_parent=parent,
+                                            saved_base=saved_base)
 
 
 def _observe_found_source(path: Path, name: str, row: tuple,
@@ -1632,12 +2287,23 @@ def _observe_found_source(path: Path, name: str, row: tuple,
     raise DestinationRefused("foreign_found_source_image")
 
 
-def _recover_found_preimages_locked(rows: dict, targets: dict, *, store, record: dict,
-                                   plan_bytes: bytes, uid: int, attest) -> dict:
-    """Restore only journal-attributed writes with the original Config and P2 held."""
+def _restore_found_preimages_locked(rows: dict, targets: dict, *, store, record: dict,
+                                   plan_bytes: bytes, uid: int, attest,
+                                   bound_attest=None) -> dict:
+    """Restore attributed files but retain the original nonterminal rollback WAL.
+
+    A caller composing runtime rollback must prove its other resources before
+    terminalizing. Returning this file checkpoint is NOT a runtime receipt.
+    No extra lock, writer, or journal is introduced.
+    """
     from shared_apply_operation import FOUND_RESTORING, FOUND_ROLLBACK_FROM
 
-    if record["phase"] not in FOUND_ROLLBACK_FROM | {FOUND_RESTORING}:
+    stopped = "stopped_predecessor" in record
+    if stopped and type(bound_attest) is not _StoppedFoundRestoreFileWitness:
+        raise DestinationRefused("found_rollback_phase_refused")
+    prefix = record["phase"] == "activating" and (
+        "running_predecessor" in record or stopped)
+    if not prefix and record["phase"] not in FOUND_ROLLBACK_FROM | {FOUND_RESTORING}:
         raise DestinationRefused("found_rollback_phase_refused")
     verified = _qualified_shared_found_batch(rows)
     if set(targets) != set(verified) or len(set(targets.values())) != len(verified):
@@ -1647,6 +2313,10 @@ def _recover_found_preimages_locked(rows: dict, targets: dict, *, store, record:
 
     def observe_all():
         found = record["found"]
+        if prefix and record["phase"] == "activating":
+            # Read-only projection for the pre-write phase. No file stage
+            # exists until the original writer records its own intent.
+            found = {**found, "stages": {}}
         out = {}
         for name in SHARED_FOUND_NAMES:
             path = targets[name]
@@ -1662,8 +2332,11 @@ def _recover_found_preimages_locked(rows: dict, targets: dict, *, store, record:
         return out
 
     observe_all()
+    store._attest_bound_found_checkpoint(record, bound_attest)
     if record["phase"] != FOUND_RESTORING:
-        record = store.record_found_rollback(record, plan_bytes)
+        record = store.record_found_rollback(
+            record, plan_bytes, bound_attest=bound_attest)
+    synced_parents = set()
     for name in reversed(SHARED_FOUND_NAMES):
         path = targets[name]
         before, after, _, status = verified[name]
@@ -1671,9 +2344,11 @@ def _recover_found_preimages_locked(rows: dict, targets: dict, *, store, record:
         state, identity, linked_temp = observe_all()[name]
         if attest() is not True:
             raise DestinationRefused("original_found_rollback_witness_refused")
+        store._attest_bound_found_checkpoint(record, bound_attest)
         if state == "after":
             if status == "missing":
-                record = store.record_found_rollback(record, plan_bytes, source=name)
+                record = store.record_found_rollback(
+                    record, plan_bytes, source=name, bound_attest=bound_attest)
                 # Recheck the exact attributed inode immediately before unlink.
                 if _observe_found_source(path, name, verified[name], record["found"],
                                          uid) != (state, identity, linked_temp):
@@ -1689,18 +2364,19 @@ def _recover_found_preimages_locked(rows: dict, targets: dict, *, store, record:
                     temp.unlink()
                     _sync(path.parent)
 
-                def stage_restore(phase, item, content):
+                def stage_restore(phase, item, content, info):
                     nonlocal record
                     if phase == "ready":
-                        actual, st = _target(item, uid)
-                        if actual != before or content != before or attest() is not True:
+                        if content != before or attest() is not True:
                             raise DestinationRefused("original_found_restore_stage_refused")
-                        pin = {**_stage_pin(st, actual), "temp": item.name}
+                        pin = {**_stage_pin(info, content), "temp": item.name}
                         record = store.record_found_rollback(
-                            record, plan_bytes, source=name, pin=pin)
+                            record, plan_bytes, source=name, pin=pin,
+                            bound_attest=bound_attest)
 
                 _replace(path, after, before, uid, stage_fn=stage_restore,
                          expected_identity=identity)
+            synced_parents.add(path.parent)
         # Clean a ready forward file that never installed, or the remaining
         # link of an interrupted create. Never scan/unlink by a name pattern.
         forward = found["stages"].get(name, {}).get("pin")
@@ -1708,19 +2384,52 @@ def _recover_found_preimages_locked(rows: dict, targets: dict, *, store, record:
         if temp is not None:
             temp.unlink()
             _sync(path.parent)
+            synced_parents.add(path.parent)
+    # A previous attempt can have performed rename/unlink but died before
+    # directory fsync. Observing an already-restored pathname is not a
+    # durability receipt. Sync each affected parent not already synchronized
+    # by a successful mutation in this invocation (known and Auto can live
+    # in distinct directories). Keep the original nonterminal WAL on error.
+    affected_parents = {targets[name].parent for name in record["found"]["stages"]}
+    for parent in sorted(affected_parents - synced_parents):
+        _sync(parent)
     if (any(state == "after" for state, _, _ in observe_all().values()) or
             attest() is not True):
         raise DestinationRefused("original_found_restore_not_attested")
-    return store.record_found_rollback(record, plan_bytes, complete=True)
+    if store.read() != record:
+        raise DestinationRefused("original_found_rollback_witness_refused")
+    return record
+
+
+def _recover_found_preimages_locked(rows: dict, targets: dict, *, store, record: dict,
+                                   plan_bytes: bytes, uid: int, attest,
+                                   bound_attest=None) -> dict:
+    """Existing file-only recovery: restore and finish the same original WAL."""
+    if "running_predecessor" in record:
+        raise DestinationRefused("running_found_runtime_recovery_required")
+    if "stopped_predecessor" in record:
+        raise DestinationRefused("found_rollback_phase_refused")
+    restored = _restore_found_preimages_locked(
+        rows, targets, store=store, record=record, plan_bytes=plan_bytes,
+        uid=uid, attest=attest, bound_attest=bound_attest)
+    return store.record_found_rollback(
+        restored, plan_bytes, complete=True, bound_attest=bound_attest)
 
 
 def _native_found_wal_context(operation_id: str, config_fd: int):
-    """Bind a private found phase to the existing locked Config and seal."""
+    """Bind a private ordinary Found phase; never select the joined prefix."""
+    return _read_native_found_wal_context(operation_id, config_fd, running=False)
+
+
+def _read_native_found_wal_context(operation_id: str, config_fd: int, *, running: bool,
+                                   stopped: bool = False):
+    """Same native Config/seal reader for disjoint original scopes."""
     import sys
     if (not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
             not isinstance(operation_id, str) or
             not re.fullmatch(r"[a-f0-9]{32}", operation_id) or
-            type(config_fd) is not int or config_fd < 3):
+            type(config_fd) is not int or config_fd < 3 or config_fd == 9 or
+            type(running) is not bool or type(stopped) is not bool or (running and stopped)):
         raise DestinationRefused("original_native_fd9_required")
     from shared_apply_seal import WORK, verify_seal
     from shared_apply_operation import SharedApplyOperation
@@ -1737,7 +2446,8 @@ def _native_found_wal_context(operation_id: str, config_fd: int):
     store = SharedApplyOperation(owner=0)
     record = store.read()
     if (record is None or
-            "found" not in record or
+            "found" not in record or ("stopped_predecessor" in record) != stopped or
+            ("running_predecessor" in record) != running or
             record["detail"]["id"] != operation_id or
             record["detail"]["page"] != "strategies"):
         raise DestinationRefused("original_apply_not_activating")
@@ -1773,6 +2483,33 @@ def _native_found_wal_context(operation_id: str, config_fd: int):
     return store, record, raw, plan["found_batch"], targets, attest
 
 
+def _bound_found_native_witness(store, original: dict, attest):
+    """Same original FD4/FD9/P2 scope, exact immutable identity across phases.
+
+    The caller holds the existing destination lock continuously. The WAL
+    checks both roots itself; this witness additionally binds each phase to
+    the original native Config descriptor and sealed operation context.
+    No phase, caller-provided digest or semantic receipt grants lifecycle.
+    """
+    if "manifest" not in original and "previous_manifest" not in original:
+        return None
+    if "manifest" not in original or "found" not in original:
+        raise DestinationRefused("original_found_candidate_pin_required")
+    identity = tuple(original.get(key) for key in
+                     ("detail", "previous", "manifest", "previous_manifest", "running_predecessor"))
+    intent = tuple(original["found"].get(key) for key in
+                   ("schema", "kind", "plan_sha256", "sources", "runtime_mode"))
+
+    def witness(record):
+        return (type(record) is dict and "found" in record and
+                tuple(record.get(key) for key in
+                      ("detail", "previous", "manifest", "previous_manifest", "running_predecessor")) == identity and
+                tuple(record["found"].get(key) for key in
+                      ("schema", "kind", "plan_sha256", "sources", "runtime_mode")) == intent and
+                store.read() == record and attest() is True and store.read() == record)
+    return witness
+
+
 def _attest_found_after_locked(rows: dict, targets: dict, record: dict, *, uid: int) -> bool:
     """The recorded post-images belong to this Apply, including untouched sources."""
     batch = _qualified_shared_found_batch(rows)
@@ -1790,12 +2527,173 @@ def _attest_found_after_locked(rows: dict, targets: dict, record: dict, *, uid: 
     return True
 
 
+def _attest_bound_inert_found_predecessor(record: dict) -> tuple[str, str]:
+    """Original full stopped owner proof before bound file save or rollback.
+
+    No native Config or P2a queue acquisition here. The original caller
+    already holds FD9 -> Config -> P2. Retired learning needs its own
+    lock-order-correct retirement proof, so it remains explicitly refused.
+    """
+    from neutral_schema3_quiescent_preimage import (
+        _zero_processes, _safe_empty_directory, _empty_kernel,
+        CHILD_PID, MONITOR_PID, DAEMON_PID, PRODUCER_ROOT)
+    from neutral_schema3_previous_physical import _full_prior_tree
+    from auto_detect_minute import inspect_inert_release
+    from shared_apply_seal import WORK
+    from voice_live_inspect import COMMON_ACTIVE
+
+    prior = record.get("previous")
+    if (type(prior) is not dict or
+            prior["candidate"] != record["detail"]["base"] or
+            record.get("previous_manifest", {}).get("schema") == 2):
+        raise DestinationRefused("bound_found_stopped_inert_owner_required")
+    _zero_processes((CHILD_PID, MONITOR_PID, DAEMON_PID))
+    old_work = WORK / prior["id"]
+    tree = _full_prior_tree(old_work, COMMON_ACTIVE, 0)
+    if inspect_inert_release(old_work / "release", owner_uid=0) != "inactive":
+        raise DestinationRefused("bound_found_inert_owner_required")
+    _safe_empty_directory(PRODUCER_ROOT, 0)
+    kernel = _empty_kernel(old_work / "release")
+    _zero_processes((CHILD_PID, MONITOR_PID, DAEMON_PID))
+    return tree, kernel
+
+
+@contextmanager
+def _bound_found_queue_scope(queue_fd: int | None):
+    """Borrow P2a from the original parent; never acquire it after Config."""
+    if queue_fd is None:
+        yield None
+        return
+    from auto_detect_storage import ROOT as QUEUE_ROOT, ENGINE_USER
+    from voice_ipfw_adapter import require_lifecycle_lock
+    import pwd
+
+    require_lifecycle_lock()
+    gid = pwd.getpwnam(ENGINE_USER).pw_gid
+    if gid <= 0:
+        raise DestinationRefused("bound_found_learning_gid_unqualified")
+    queue = DurableInbox(QUEUE_ROOT, owner_uid=0, writer_gid=gid)
+    # No fresh Config lock on exit: the original PHP Config::save may
+    # already have released FD4 while the parent still owns P2a.
+    with queue.inherited_exclusive(queue_fd):
+        yield queue
+
+
+def _attest_bound_found_predecessor(record: dict, config_fd: int,
+                                    queue: DurableInbox | None):
+    """Full stopped original owner, inert or already terminal retired learning.
+
+    A running owner is never qualified for physical Found writes by this
+    function. Learning requires the original inherited P2a before Config,
+    immutable historical PID/epoch, terminal ACK/archive and all-PID P2b.
+    No retirement repair, queue acquisition, signal or Config save here.
+    """
+    if record.get("previous_manifest", {}).get("schema") != 2:
+        return _attest_bound_inert_found_predecessor(record)
+    if not isinstance(queue, DurableInbox) or not queue._held:
+        raise DestinationRefused("bound_found_original_queue_fd_required")
+
+    from auto_detect_owner import attest_bound_found_stopped_learning_predecessor
+    from auto_detect_learning_retirement import retired_learning_stopped, RETIRE_DIR, READY
+    from auto_detect_fd import _probe_original_inode
+    from neutral_schema3_quiescent_preimage import (
+        _zero_processes, _empty_kernel, CHILD_PID, MONITOR_PID, DAEMON_PID)
+    from neutral_schema3_previous_physical import _full_prior_tree
+    from neutral_root_stage import verify_original_operation_pins
+    from shared_apply_seal import WORK
+    from voice_live_inspect import COMMON_ACTIVE
+
+    prior = record["previous"]
+    def attest():
+        return attest_bound_found_stopped_learning_predecessor(record, config_fd)
+
+    def inspect(path, device, inode, *, owner, writer_gid):
+        return _probe_original_inode(
+            path, device, inode, owner=owner, writer_gid=writer_gid,
+            attest_owner=lambda: attest().owner == owner)
+
+    verify_original_operation_pins(record=record, parent=WORK, owner_uid=0)
+    _zero_processes((CHILD_PID, MONITOR_PID, DAEMON_PID))
+    proof = attest()
+    if (proof.operation_id != prior["id"] or proof.generation != prior["id"] or
+            proof.owner_candidate_sha256 != prior["candidate"]):
+        raise DestinationRefused("bound_found_retired_owner_changed")
+    old_work = WORK / prior["id"]
+    tree = _full_prior_tree(old_work, COMMON_ACTIVE, 0)
+    receipts = EpochReceipts(owner_uid=0, writer_gid=queue.writer_gid)
+    ready = receipts._generation(proof.generation, create=False) / RETIRE_DIR / READY
+    before = _read(ready, 0)
+    if not retired_learning_stopped(
+            receipts, queue, proof, old_work,
+            attest=attest, inspect=inspect, repair=False):
+        raise DestinationRefused("bound_found_learning_retirement_incomplete")
+    kernel = _empty_kernel(old_work / "release")
+    _zero_processes((CHILD_PID, MONITOR_PID, DAEMON_PID))
+    verify_original_operation_pins(record=record, parent=WORK, owner_uid=0)
+    if (attest() != proof or _read(ready, 0) != before or
+            _full_prior_tree(old_work, COMMON_ACTIVE, 0) != tree):
+        raise DestinationRefused("bound_found_retired_owner_changed")
+    return tree, kernel, proof, _sha(before)
+
+
+def shared_apply_bound_found_files_original_fd9(operation_id: str, config_fd: int,
+                                               *, raw_pipe: bytes, config_digest: str,
+                                               before_save, queue_fd: int | None = None) -> dict:
+    """Private original PHP/FD9 file-save integration, not a lifecycle command.
+
+    Bind from the actual original source, then enter the existing three-file
+    CAS and Config-saving checkpoint while the same final semantic P2 scope
+    remains held. No alternate file or Config writer. The first supported
+    physical predecessor is stopped: inert or fully retired learning under
+    the original inherited P2a. A running predecessor remains fenced.
+    """
+    from neutral_shared_apply_source_gate import (
+        native_bind_found_prepared_fd9, _with_native_found_prepared_semantic)
+
+    if not callable(before_save):
+        raise DestinationRefused("bound_found_original_save_scope_required")
+    def write_locked(semantic, store, record, raw, rows, targets, attest):
+        prior = record.get("previous")
+        mode = record["found"].get("runtime_mode")
+        if (type(prior) is not dict or semantic.previous_state != "stopped" or
+                semantic.previous_generation != prior["id"] or
+                semantic.candidate_root_sha256 != record["manifest"]["root_sha256"] or
+                mode not in ("0", "1") or (mode == "1" and not semantic.candidate_enabled)):
+            raise DestinationRefused("bound_found_stopped_inert_owner_required")
+
+        physical = _attest_bound_found_predecessor(record, config_fd, queue)
+        if (_attest_bound_found_predecessor(record, config_fd, queue) != physical or
+                store.read() != record or attest() is not True):
+            raise DestinationRefused("bound_found_old_owner_changed")
+        native_witness = _bound_found_native_witness(store, record, attest)
+
+        def bound_attest(current):
+            # Recheck full old owner immediately before the first physical
+            # write and before Config::save. Between those two, original
+            # FD9+FD4+P2 and immutable pins guard every durable inode stage.
+            return (native_witness(current) and
+                    (current["phase"] not in ("prepared", "found-files-written") or
+                     _attest_bound_found_predecessor(current, config_fd, queue) == physical))
+
+        return _write_shared_found_files_locked(
+            store, record, raw, rows, targets, attest,
+            before_save=before_save, bound_attest=bound_attest)
+
+    with _bound_found_queue_scope(queue_fd) as queue:
+        _, pending, _, _, _, _ = _native_found_wal_context(operation_id, config_fd)
+        if pending.get("previous_manifest", {}).get("schema") == 2 and queue is None:
+            raise DestinationRefused("bound_found_original_queue_fd_required")
+        witness, _ = native_bind_found_prepared_fd9(
+            operation_id, raw_pipe, config_fd, config_digest=config_digest)
+        return _with_native_found_prepared_semantic(
+            witness, config_fd, config_digest=config_digest,
+            continue_locked=write_locked)
+
+
 def shared_apply_found_files_original_fd9(operation_id: str, config_fd: int,
                                           *, before_save=None) -> dict:
     """Apply the P2 files under the original WAL and keep P2 through native save."""
-    from auto_detect_effective_known import _verify_planned_preimages_locked
     from auto_detect_gui_hostlist import AUTO_LOCK
-    from auto_detect_owned_sources import OWNED_ROOT, read_owned
 
     store, record, raw, rows, targets, attest = _native_found_wal_context(
         operation_id, config_fd)
@@ -1804,32 +2702,1619 @@ def shared_apply_found_files_original_fd9(operation_id: str, config_fd: int,
     # A verified OLD root is not a verified successor. Never enter P2 writes.
     if "previous_manifest" in record or "manifest" in record:
         raise DestinationRefused("original_found_dual_root_not_bound")
-    verified = _qualified_shared_found_batch(rows)
     with exclusive_destination_lock(AUTO_LOCK, 0):
-        _verify_planned_preimages_locked(verified, targets, owned_root=OWNED_ROOT, owner_uid=0)
+        return _write_shared_found_files_locked(
+            store, record, raw, rows, targets, attest, before_save=before_save)
 
-        def exact_original_witness(phase: str, content: bytes) -> bool:
-            if content != raw or not attest():
-                return False
-            if phase == "found-files-writing":
-                _verify_planned_preimages_locked(
-                    verified, targets, owned_root=OWNED_ROOT, owner_uid=0)
-            elif phase == "found-files-written":
-                owned = read_owned(OWNED_ROOT, owner_uid=0)
-                if (owned is None or any(owned[name].encode() != verified[name][1]
-                                          for name in ("youtube", "user"))):
-                    return False
-            return True
 
-        result = _locked_shared_found_apply_journal(
-            rows, targets, store=store, detail=record["detail"],
-            plan_bytes=raw, uid=0, attest=exact_original_witness)
-        if before_save is not None:
-            store.advance_found_config(
-                "found-config-saving", record["detail"], raw,
-                lambda phase, content: attest() and _attest_found_after_locked(
-                    rows, targets, store.read(), uid=0))
-            # Config::save() can release FD4. The callback must only wait for
-            # the PHP parent's acknowledgement; never try to re-lock Config.
-            before_save()
+def _restore_running_found_intact_locked(operation_id: str, *, config_fd: int,
+                                          config_digest: str, queue_fd: int | None = None) -> dict:
+    """Private rollback checkpoint for an original owner never stopped.
+
+    Under the same P2 lock, prove the untouched files and original physical
+    owner before every existing WAL checkpoint. This is not a terminal
+    runtime receipt, a launch permission or an installed recovery entry.
+    """
+    from auto_detect_effective_known import _verify_planned_preimages_locked
+    from auto_detect_gui_hostlist import AUTO_LOCK
+    from auto_detect_owned_sources import OWNED_ROOT
+    from neutral_schema3_previous_physical import (
+        LockedRunningPredecessor, _observe_running_bound_cutover_locked)
+    from shared_apply_operation import _validate_record
+
+    store, original, raw, rows, targets, attest = _read_native_found_wal_context(
+        operation_id, config_fd, running=True)
+    _validate_record(original)
+
+    def scope(current):
+        return (current["phase"] in ("activating", "found-restoring") and
+                "running_predecessor" in current and
+                not current["found"].get("stages") and
+                not current["found"].get("restoring") and "post" not in current["found"])
+
+    if not scope(original) or config_digest != original["detail"]["base"]:
+        raise DestinationRefused("running_found_intact_scope")
+    verified = _qualified_shared_found_batch(rows)
+    if not any(row[0] != row[1] for row in verified.values()):
+        raise DestinationRefused("running_found_change_required")
+    with exclusive_destination_lock(AUTO_LOCK, 0):
+        witness = _bound_found_native_witness(store, original, attest)
+
+        def observe(current):
+            if witness is None or not scope(current) or not witness(current):
+                raise DestinationRefused("running_found_intact_owner_changed")
+            _verify_planned_preimages_locked(verified, targets, owned_root=OWNED_ROOT, owner_uid=0)
+            proof = _observe_running_bound_cutover_locked(current, config_fd=config_fd,
+                config_digest=config_digest, stage="rollback-intact", queue_fd=queue_fd,
+                found_prelaunch=True)
+            if type(proof) is not LockedRunningPredecessor or not witness(current):
+                raise DestinationRefused("running_found_intact_physical_refused")
+            _verify_planned_preimages_locked(verified, targets, owned_root=OWNED_ROOT, owner_uid=0)
+            return proof
+
+        first = observe(original)
+
+        def bound(current):
+            return observe(current) == first
+
+        if not bound(original):
+            raise DestinationRefused("running_found_intact_physical_changed")
+        result = _restore_found_preimages_locked(rows, targets, store=store, record=original,
+            plan_bytes=raw, uid=0, attest=attest, bound_attest=bound)
+        if result["phase"] != "found-restoring" or not bound(result):
+            raise DestinationRefused("running_found_intact_readback_refused")
         return result
+
+
+def _restore_running_found_quiescent_locked(operation_id: str, *, config_fd: int,
+                                             config_digest: str, queue_fd: int | None = None,
+                                             destination_fd: int | None = None) -> dict:
+    """Restore attributed files while the D15 backup and stopped census hold.
+
+    This is only the nonterminal file half of joined rollback. The original
+    runtime tree and process must still be restored by the lifecycle owner.
+    No candidate launch or Config write is authorized by this checkpoint.
+    """
+    from auto_detect_gui_hostlist import AUTO_LOCK
+    from neutral_schema3_previous_physical import (
+        RunningBoundCutoverReceipt, _observe_running_bound_cutover_locked)
+    from shared_apply_operation import _validate_record
+
+    store, original, raw, rows, targets, attest = _read_native_found_wal_context(
+        operation_id, config_fd, running=True)
+    _validate_record(original)
+
+    def scope(current):
+        return (current["phase"] in ("activating", "found-files-writing",
+                                      "found-files-written", "found-config-saving", "found-restoring") and
+                "running_predecessor" in current and
+                (current["phase"] != "found-config-saving" or
+                 current["detail"]["base"] != current["detail"]["candidate"]))
+
+    if not scope(original) or config_digest != original["detail"]["base"]:
+        raise DestinationRefused("running_found_quiescent_scope")
+    verified = _qualified_shared_found_batch(rows)
+    if not any(row[0] != row[1] for row in verified.values()):
+        raise DestinationRefused("running_found_change_required")
+    with _original_destination_scope(AUTO_LOCK, 0, destination_fd):
+        witness = _bound_found_native_witness(store, original, attest)
+
+        def observe(current):
+            if destination_fd is not None:
+                _assert_inherited_destination_fd(destination_fd, AUTO_LOCK, 0)
+            if witness is None or not scope(current) or not witness(current):
+                raise DestinationRefused("running_found_quiescent_owner_changed")
+            value = _observe_running_bound_cutover_locked(current, config_fd=config_fd,
+                config_digest=config_digest, stage="rollback-quiescent", queue_fd=queue_fd,
+                found_prelaunch=True)
+            if (type(value) is not RunningBoundCutoverReceipt or
+                    value.generation != operation_id or
+                    value.root_sha256 != original["manifest"]["root_sha256"] or
+                    value.config_base_sha256 != config_digest or
+                    value.backup_sha256 != original["running_predecessor"]["release_sha256"] or
+                    value.enabled is not True or value.running is not None or
+                    value.executable_identity is not None or
+                    value.kernel_state != "native-managed-kernel-prior-quiescent" or
+                    not witness(current)):
+                raise DestinationRefused("running_found_quiescent_physical_refused")
+            return value
+
+        first = observe(original)
+
+        def bound(current):
+            return observe(current) == first
+
+        if not bound(original):
+            raise DestinationRefused("running_found_quiescent_physical_changed")
+        # A failed/uncertain Config save can roll back only when the original
+        # PHP owner freshly proves the DISTINCT base image. Preserve D20's
+        # durable pin in the rollback WAL; never rewind to a forward phase.
+        current = original
+        if current["phase"] == "found-config-saving":
+            if not _attest_found_after_locked(rows, targets, current, uid=0):
+                raise DestinationRefused("running_found_config_rollback_postimage_changed")
+            restoring = {**current, "phase": "found-restoring", "found": {
+                **current["found"], "restoring": {}}}
+            _validate_record(restoring)
+            current = store._persist_found_checkpoint(current, restoring, bound)
+        result = _restore_found_preimages_locked(rows, targets, store=store, record=current,
+            plan_bytes=raw, uid=0, attest=attest, bound_attest=bound)
+        if result["phase"] != "found-restoring" or not bound(result):
+            raise DestinationRefused("running_found_quiescent_readback_refused")
+        return result
+
+
+def _attest_found_restored_locked(rows: dict, targets: dict, record: dict, *, uid: int) -> tuple:
+    """Observe exact original or attributed restored inodes, without writes."""
+    batch = _qualified_shared_found_batch(rows)
+    if (record["phase"] != "found-restoring" or set(targets) != set(batch) or
+            len(set(targets.values())) != len(batch)):
+        raise DestinationRefused("running_found_restored_file_scope")
+    found = record["found"]
+    observed = []
+    for name in SHARED_FOUND_NAMES:
+        path = targets[name]
+        state, identity, alias = _observe_found_source(path, name, batch[name], found, uid)
+        if state not in ("before", "restored") or alias is not None:
+            raise DestinationRefused("running_found_restored_file_incomplete")
+        forward = found["stages"].get(name, {}).get("pin")
+        backward = found["restoring"].get(name)
+        if any(pin is not None and _found_temp(path, pin, uid) is not None
+               for pin in (forward, backward)):
+            raise DestinationRefused("running_found_restored_temporary_residue")
+        observed.append((name, state, identity))
+    return tuple(observed)
+
+
+def _guard_running_found_quiescent_restore_locked(operation_id: str, config_witness: str, *,
+                                                  config_fd: int, destination_fd: int,
+                                                  queue_fd: int | None = None):
+    """Read-only guard for original D15 restore under borrowed parent P2.
+
+    Both the original Config witness and native owner/file/physical evidence
+    are checked; a descriptor number or a quiescent receipt alone is not a
+    permit. No nested P2 acquisition and no lifecycle action here.
+    """
+    from auto_detect_gui_hostlist import AUTO_LOCK
+    from neutral_schema3_previous_physical import (
+        RunningBoundCutoverReceipt, _observe_running_bound_cutover_locked)
+    from neutral_schema3_saved_wan_preimage import _native_wan_locked
+    from neutral_shared_apply_source_gate import _read, MAX_FILE
+    from shared_apply_operation import _validate_record, _config_observation_witness
+    from shared_apply_seal import WORK
+
+    if (type(destination_fd) is not int or destination_fd < 3 or
+            destination_fd in (9, config_fd, queue_fd)):
+        raise DestinationRefused("running_found_restore_gui_fd_scope")
+    _assert_inherited_destination_fd(destination_fd, AUTO_LOCK, 0)
+    store, original, raw, rows, targets, attest = _read_native_found_wal_context(
+        operation_id, config_fd, running=True)
+    _validate_record(original)
+    base = original["detail"]["base"]
+    if (original["phase"] != "found-restoring" or "running_predecessor" not in original or
+            config_witness != _config_observation_witness(original["detail"],
+                original["found"]["plan_sha256"], base) or
+            not any(row[0] != row[1] for row in _qualified_shared_found_batch(rows).values())):
+        raise DestinationRefused("running_found_restore_base_scope")
+    witness = _bound_found_native_witness(store, original, attest)
+
+    def observe(current):
+        _assert_inherited_destination_fd(destination_fd, AUTO_LOCK, 0)
+        if witness is None or not witness(current):
+            raise DestinationRefused("running_found_restore_owner_changed")
+        files = _attest_found_restored_locked(rows, targets, current, uid=0)
+        value = _observe_running_bound_cutover_locked(current, config_fd=config_fd,
+            config_digest=base, stage="rollback-quiescent", queue_fd=queue_fd,
+            found_prelaunch=True)
+        old_wan = json.loads(_read(WORK / current["previous"]["id"] / "release" /
+                                  "voice-plan.json", 0, MAX_FILE))["capture"]["wan"]
+        if (type(value) is not RunningBoundCutoverReceipt or
+                value.generation != operation_id or
+                value.root_sha256 != original["manifest"]["root_sha256"] or
+                value.config_base_sha256 != base or
+                value.backup_sha256 != original["running_predecessor"]["release_sha256"] or
+                value.enabled is not True or value.running is not None or
+                value.executable_identity is not None or
+                value.kernel_state != "native-managed-kernel-prior-quiescent" or
+                _native_wan_locked(config_fd) != old_wan or not witness(current) or
+                _attest_found_restored_locked(rows, targets, current, uid=0) != files):
+            raise DestinationRefused("running_found_restore_quiescent_refused")
+        _assert_inherited_destination_fd(destination_fd, AUTO_LOCK, 0)
+        return files, value
+
+    first = observe(original)
+    store._attest_bound_found_checkpoint(original, lambda current: observe(current) == first)
+    return original, first[1]
+
+
+def _with_running_found_restored_locked(operation_id: str, *, config_fd: int,
+                                         config_digest: str, queue_fd: int | None,
+                                         continue_locked, destination_fd: int | None = None):
+    """Keep the original P2 scope through the selected private continuation."""
+    from auto_detect_gui_hostlist import AUTO_LOCK
+    from neutral_schema3_previous_physical import (
+        LockedRunningPredecessor, _observe_running_bound_cutover_locked)
+    from shared_apply_operation import _validate_record
+
+    store, original, raw, rows, targets, attest = _read_native_found_wal_context(
+        operation_id, config_fd, running=True)
+    _validate_record(original)
+    if (original["phase"] != "found-restoring" or "running_predecessor" not in original or
+            config_digest != original["detail"]["base"] or
+            not any(row[0] != row[1] for row in _qualified_shared_found_batch(rows).values())):
+        raise DestinationRefused("running_found_restored_scope")
+    with _original_destination_scope(AUTO_LOCK, 0, destination_fd):
+        witness = _bound_found_native_witness(store, original, attest)
+
+        def observe(current):
+            if destination_fd is not None:
+                _assert_inherited_destination_fd(destination_fd, AUTO_LOCK, 0)
+            if witness is None or not witness(current):
+                raise DestinationRefused("running_found_restored_owner_changed")
+            files = _attest_found_restored_locked(rows, targets, current, uid=0)
+            proof = _observe_running_bound_cutover_locked(current, config_fd=config_fd,
+                config_digest=config_digest, stage="rollback-restored", queue_fd=queue_fd,
+                found_prelaunch=True)
+            if (type(proof) is not LockedRunningPredecessor or
+                    proof.generation != operation_id or proof.config_base_sha256 != config_digest or
+                    proof.previous_generation != original["previous"]["id"] or
+                    proof.previous_root_sha256 != original["previous_manifest"]["root_sha256"] or
+                    proof.release_sha256 != original["running_predecessor"]["release_sha256"] or
+                    not witness(current) or
+                    _attest_found_restored_locked(rows, targets, current, uid=0) != files):
+                raise DestinationRefused("running_found_restored_observation_changed")
+            return files, proof
+
+        first = observe(original)
+        return continue_locked(store, original, raw, first, observe)
+
+
+def _attest_running_found_restored_locked(operation_id: str, *, config_fd: int,
+                                          config_digest: str, queue_fd: int | None = None,
+                                          destination_fd: int | None = None):
+    """Observe the joined rollback, not a terminal receipt or lifecycle permit."""
+    def attest(store, original, raw, first, observe):
+        store._attest_bound_found_checkpoint(original, lambda current: observe(current) == first)
+        return original, first[1]
+
+    return _with_running_found_restored_locked(operation_id, config_fd=config_fd,
+        config_digest=config_digest, queue_fd=queue_fd, continue_locked=attest,
+        destination_fd=destination_fd)
+
+
+def _finish_running_found_restored_locked(operation_id: str, *, config_fd: int,
+                                          config_digest: str, queue_fd: int | None = None,
+                                          destination_fd: int | None = None) -> dict:
+    """Private terminal checkpoint for the already restored warm owner.
+
+    No physical actuator, new lock, Config save or installed entry. Never
+    use a proof returned after P2 release to clear a recovery obligation.
+    """
+    def finish(store, original, raw, first, observe):
+        return store._finish_running_found_rollback(original, raw, config_fd=config_fd,
+            config_digest=config_digest, first=first, observe=observe)
+
+    return _with_running_found_restored_locked(operation_id, config_fd=config_fd,
+        config_digest=config_digest, queue_fd=queue_fd, continue_locked=finish,
+        destination_fd=destination_fd)
+
+
+def _run_running_found_quiescent_restore_locked(operation_id: str, config_witness: str, *,
+                                                config_fd: int, queue_fd: int | None = None) -> dict:
+    """Original D15 warm rollback, one P2 owner through shell and WAL.
+
+    This is still a private continuation of the original Config-held owner;
+    it is not a public recovery selector. A child failure never authorizes
+    another physical attempt. The restored WAL is written only on readback.
+    """
+    from auto_detect_gui_hostlist import AUTO_LOCK
+    from neutral_schema3_quiescent_preimage import SCRIPT, _run_bound_restore_joined
+    from neutral_schema3_saved_wan_preimage import _native_wan_locked
+    from neutral_shared_apply_source_gate import _read, MAX_FILE
+    from shared_apply_operation import _validate_record, _config_observation_witness
+    from shared_apply_seal import WORK
+
+    if (type(config_fd) is not int or config_fd != 4 or
+            (queue_fd is not None and (type(queue_fd) is not int or queue_fd != 3))):
+        raise DestinationRefused("running_found_restore_native_fd_scope")
+    store, original, raw, rows, targets, attest = _read_native_found_wal_context(
+        operation_id, config_fd, running=True)
+    _validate_record(original)
+    base = original["detail"]["base"]
+    if (original["phase"] not in ("activating", "found-files-writing", "found-files-written", "found-config-saving", "found-restoring") or
+            (original["phase"] == "found-config-saving" and base == original["detail"]["candidate"]) or
+            "running_predecessor" not in original or
+            config_witness != _config_observation_witness(original["detail"],
+                original["found"]["plan_sha256"], base)):
+        raise DestinationRefused("running_found_restore_base_scope")
+    with exclusive_destination_lock(AUTO_LOCK, 0) as fd:
+        _assert_inherited_destination_fd(fd, AUTO_LOCK, 0)
+        # POSIX shell redirections use reserved single-digit FDs. Duplicate
+        # ONLY this OFD if needed; never relock or overwrite another FD.
+        borrowed = fd if 5 <= fd <= 8 else fcntl.fcntl(fd, fcntl.F_DUPFD_CLOEXEC, 5)
+        try:
+            if not 5 <= borrowed <= 8:
+                raise DestinationRefused("running_found_restore_gui_fd_capacity")
+            _assert_inherited_destination_fd(borrowed, AUTO_LOCK, 0)
+            if store.read() != original or attest() is not True:
+                raise DestinationRefused("running_found_restore_owner_changed")
+            old_wan = json.loads(_read(WORK / original["previous"]["id"] / "release" /
+                                      "voice-plan.json", 0, MAX_FILE))["capture"]["wan"]
+            if _native_wan_locked(config_fd) != old_wan:
+                raise DestinationRefused("running_found_restore_wan_changed")
+            # A previous child may have restored the old owner before its
+            # reply was lost. Read back the complete old image under this
+            # same P2, before ANY file or physical action. A read-only
+            # refusal is not permission to retry; the quiescent path below
+            # must independently prove its exact own preimage. Never catch
+            # a terminal WAL write failure and turn it into another Start.
+            if original["phase"] == "found-restoring":
+                try:
+                    restored, _ = _attest_running_found_restored_locked(operation_id,
+                        config_fd=config_fd, config_digest=base, queue_fd=queue_fd,
+                        destination_fd=borrowed)
+                except (OSError, ValueError, RuntimeError, TypeError, KeyError,
+                        subprocess.SubprocessError):
+                    restored = None
+                if store.read() != original or _native_wan_locked(config_fd) != old_wan:
+                    raise DestinationRefused("running_found_restore_owner_changed")
+                _assert_inherited_destination_fd(borrowed, AUTO_LOCK, 0)
+                if restored is not None:
+                    if restored != original:
+                        raise DestinationRefused("running_found_restore_owner_changed")
+                    return _finish_running_found_restored_locked(operation_id, config_fd=config_fd,
+                        config_digest=base, queue_fd=queue_fd, destination_fd=borrowed)
+            # A claimed D16 may have left a live candidate or staged IPFW.
+            # Never write the prior Found until the original physical half
+            # is independently observed quiescent with exact prior kernel.
+            if (original["phase"] in ("found-files-written", "found-config-saving") and
+                    original["running_predecessor"].get("found_launch_claimed") is True):
+                command = ("/bin/sh", str(SCRIPT / "zapret_service.sh"),
+                           "shared-apply-running-bound-restore-physical", operation_id, config_witness,
+                           f"--found-quiesce-fd={borrowed}")
+                inherited = (9, config_fd, borrowed)
+                if queue_fd is not None:
+                    command += ("--inherited-queue",)
+                    inherited += (queue_fd,)
+                reply = _run_bound_restore_joined(command, pass_fds=inherited,
+                                                  budget=120, capture_output=True)
+                if (reply.returncode != 0 or reply.stdout != b"running-bound-found-physical=quiescent\n" or
+                        store.read() != original or _native_wan_locked(config_fd) != old_wan):
+                    raise DestinationRefused("running_found_quiesce_outcome_uncertain")
+                _assert_inherited_destination_fd(borrowed, AUTO_LOCK, 0)
+            current = _restore_running_found_quiescent_locked(operation_id, config_fd=config_fd,
+                config_digest=base, queue_fd=queue_fd, destination_fd=borrowed)
+            guard, _ = _guard_running_found_quiescent_restore_locked(operation_id, config_witness,
+                config_fd=config_fd, queue_fd=queue_fd, destination_fd=borrowed)
+            if guard != current or store.read() != current:
+                raise DestinationRefused("running_found_restore_owner_changed")
+            command = ("/bin/sh", str(SCRIPT / "zapret_service.sh"),
+                       "shared-apply-running-bound-restore-physical", operation_id, config_witness,
+                       f"--found-fd={borrowed}")
+            inherited = (9, config_fd, borrowed)
+            if queue_fd is not None:
+                command += ("--inherited-queue",)
+                inherited += (queue_fd,)
+            reply = _run_bound_restore_joined(command, pass_fds=inherited,
+                                              budget=120, capture_output=True)
+            if (reply.returncode != 0 or reply.stdout != b"running-bound-physical=restored\n" or
+                    store.read() != current or _native_wan_locked(config_fd) != old_wan):
+                raise DestinationRefused("running_found_restore_outcome_uncertain")
+            _assert_inherited_destination_fd(borrowed, AUTO_LOCK, 0)
+            return _finish_running_found_restored_locked(operation_id, config_fd=config_fd,
+                config_digest=base, queue_fd=queue_fd, destination_fd=borrowed)
+        finally:
+            if borrowed != fd:
+                os.close(borrowed)
+
+
+def _guard_running_found_prepare_locked(operation_id: str, config_witness: str, *,
+                                          config_fd: int, destination_fd: int,
+                                          queue_fd: int | None = None):
+    """D15 may stop only the exact pinned old owner with untouched Found."""
+    from auto_detect_gui_hostlist import AUTO_LOCK
+    from auto_detect_owned_sources import OWNED_ROOT
+    from auto_detect_effective_known import _verify_planned_preimages_locked
+    from neutral_schema3_previous_physical import (
+        LockedRunningPredecessor, _observe_running_bound_cutover_locked)
+    from neutral_schema3_quiescent_preimage import (
+        _sealed_candidate_wan, _require_candidate_wan_address)
+    from neutral_schema3_saved_wan_preimage import _native_wan_locked
+    from neutral_shared_apply_source_gate import _read, MAX_FILE
+    from shared_apply_operation import _validate_record, _config_observation_witness
+    from shared_apply_seal import WORK
+
+    if (type(config_fd) is not int or config_fd != 4 or
+            (queue_fd is not None and (type(queue_fd) is not int or queue_fd != 3)) or
+            type(destination_fd) is not int or destination_fd not in (5, 6, 7, 8)):
+        raise DestinationRefused("running_found_prepare_fd_scope")
+    _assert_inherited_destination_fd(destination_fd, AUTO_LOCK, 0)
+    store, original, raw, rows, targets, attest = _read_native_found_wal_context(
+        operation_id, config_fd, running=True)
+    _validate_record(original)
+    base = original["detail"]["base"]
+    if (original["phase"] != "activating" or "running_predecessor" not in original or
+            config_witness != _config_observation_witness(original["detail"],
+                original["found"]["plan_sha256"], base)):
+        raise DestinationRefused("running_found_prepare_scope")
+    verified = _qualified_shared_found_batch(rows)
+    if not any(row[0] != row[1] for row in verified.values()):
+        raise DestinationRefused("running_found_change_required")
+    witness = _bound_found_native_witness(store, original, attest)
+
+    def observe(current):
+        _assert_inherited_destination_fd(destination_fd, AUTO_LOCK, 0)
+        if witness is None or not witness(current):
+            raise DestinationRefused("running_found_prepare_owner_changed")
+        _verify_planned_preimages_locked(verified, targets, owned_root=OWNED_ROOT, owner_uid=0)
+        # The existing intact rollback observer is read-only and proves the
+        # original PID/birth/argv, old tree and absence of backup/stage.
+        proof = _observe_running_bound_cutover_locked(current, config_fd=config_fd,
+            config_digest=base, stage="rollback-intact", queue_fd=queue_fd, found_prelaunch=True)
+        old_wan = json.loads(_read(WORK / current["previous"]["id"] / "release" /
+                                  "voice-plan.json", 0, MAX_FILE))["capture"]["wan"]
+        new_wan = json.loads(_read(WORK / operation_id / "release" /
+                                  "voice-plan.json", 0, MAX_FILE))["capture"]["wan"]
+        resolved = _sealed_candidate_wan(current, parent=WORK, owner_uid=0,
+                                         config_fd=config_fd, inert=True)
+        _require_candidate_wan_address(resolved)
+        if (type(proof) is not LockedRunningPredecessor or
+                _native_wan_locked(config_fd) != old_wan or resolved != new_wan or
+                not witness(current)):
+            raise DestinationRefused("running_found_prepare_physical_refused")
+        _verify_planned_preimages_locked(verified, targets, owned_root=OWNED_ROOT, owner_uid=0)
+        _assert_inherited_destination_fd(destination_fd, AUTO_LOCK, 0)
+        return proof
+
+    first = observe(original)
+    store._attest_bound_found_checkpoint(original, lambda current: observe(current) == first)
+    return original, first
+
+
+def _run_running_found_activation_locked(operation_id: str, config_witness: str, *,
+                                          config_fd: int, queue_fd: int | None = None,
+                                          before_save=None):
+    """Original private D15 -> CAS -> D16-D20, with continuous parent P2.
+
+    Optional original Config callback runs only after the joined staged
+    WAL is durable and under this SAME P2. Do not re-attest Config after
+    the callback: native Config::save may release FD4. Never retry a failed
+    child or infer success from its rc; no public caller yet.
+    """
+    from auto_detect_gui_hostlist import AUTO_LOCK
+    from neutral_schema3_quiescent_preimage import SCRIPT, _run_bound_restore_joined
+    from shared_apply_operation import _validate_record, _config_observation_witness
+
+    if ((before_save is not None and not callable(before_save)) or
+            type(config_fd) is not int or config_fd != 4 or
+            (queue_fd is not None and (type(queue_fd) is not int or queue_fd != 3))):
+        raise DestinationRefused("running_found_activation_fd_scope")
+    store, original, raw, rows, targets, attest = _read_native_found_wal_context(
+        operation_id, config_fd, running=True)
+    _validate_record(original)
+    base = original["detail"]["base"]
+    if (original["phase"] != "activating" or "running_predecessor" not in original or
+            config_witness != _config_observation_witness(original["detail"],
+                original["found"]["plan_sha256"], base)):
+        raise DestinationRefused("running_found_activation_scope")
+    with exclusive_destination_lock(AUTO_LOCK, 0) as fd:
+        _assert_inherited_destination_fd(fd, AUTO_LOCK, 0)
+        borrowed = fd if 5 <= fd <= 8 else fcntl.fcntl(fd, fcntl.F_DUPFD_CLOEXEC, 5)
+        try:
+            if not 5 <= borrowed <= 8:
+                raise DestinationRefused("running_found_activation_fd_capacity")
+            _assert_inherited_destination_fd(borrowed, AUTO_LOCK, 0)
+            if store.read() != original or attest() is not True:
+                raise DestinationRefused("running_found_activation_owner_changed")
+            def physical(option, expected):
+                command = ("/bin/sh", str(SCRIPT / "zapret_service.sh"),
+                           "shared-apply-running-bound-physical", operation_id,
+                           config_witness, f"{option}={borrowed}")
+                inherited = (9, config_fd, borrowed)
+                if queue_fd is not None:
+                    command += ("--inherited-queue",)
+                    inherited += (queue_fd,)
+                reply = _run_bound_restore_joined(command, pass_fds=inherited,
+                                                  budget=120, capture_output=True)
+                if reply.returncode != 0 or reply.stdout != expected:
+                    raise DestinationRefused("running_found_activation_outcome_uncertain")
+                _assert_inherited_destination_fd(borrowed, AUTO_LOCK, 0)
+
+            physical("--found-prepare-fd", b"running-bound-found-physical=prepared\n")
+            if store.read() != original or attest() is not True:
+                raise DestinationRefused("running_found_activation_owner_changed")
+            _write_running_found_prelaunch_locked(operation_id, config_fd=config_fd,
+                config_digest=base, queue_fd=queue_fd, destination_fd=borrowed)
+            written, _ = _guard_running_found_prelaunch_locked(operation_id, config_witness,
+                config_fd=config_fd, queue_fd=queue_fd, destination_fd=borrowed)
+            physical("--found-fd", b"running-bound-found-physical=staged\n")
+            expected = {**written, "running_predecessor": {
+                **written["running_predecessor"], "found_launch_claimed": True}}
+            current, receipt = _attest_running_found_staged_locked(operation_id, config_witness,
+                config_fd=config_fd, queue_fd=queue_fd, destination_fd=borrowed)
+            if current != expected or store.read() != expected:
+                raise DestinationRefused("running_found_activation_owner_changed")
+            if before_save is not None:
+                saving = _begin_running_found_config_locked(operation_id, config_witness,
+                    config_fd=config_fd, queue_fd=queue_fd, destination_fd=borrowed,
+                    expected_receipt=receipt)
+                if store.read() != saving:
+                    raise DestinationRefused("running_found_config_owner_changed")
+                # Parent may release Config in this callback. Do not acquire
+                # Config or make a second lifecycle/WAL attempt here.
+                before_save()
+                _assert_inherited_destination_fd(borrowed, AUTO_LOCK, 0)
+                if store.read() != saving:
+                    raise DestinationRefused("running_found_config_owner_changed")
+                return saving, receipt
+            return current, receipt
+        finally:
+            if borrowed != fd:
+                os.close(borrowed)
+
+
+class _StoppedFoundFileWitness:
+    """Private repeated exact inert-owner proof; not a launch or Save permit."""
+    def __init__(self, store, original, attest, *, config_fd, config_digest, destination_fd):
+        from shared_apply_operation import _stopped_found_prepared_image
+        self.store, self.attest = store, attest
+        self.config_fd, self.config_digest, self.destination_fd = config_fd, config_digest, destination_fd
+        self.prepared = _stopped_found_prepared_image(original)
+        self.marker = dict(original["stopped_predecessor"])
+        self._restored = None
+        self._written = None
+
+    @property
+    def postimage_ready(self):
+        return self._written is not None
+
+    def qualify_written(self, record, raw, rows, targets, *, uid, claimed=False):
+        if (record["phase"] != "found-files-written" or self.store.read() != record or
+                ("found_launch_claimed" in record["stopped_predecessor"]) != claimed or
+                _sha(raw) != record["found"]["plan_sha256"] or json.loads(raw)["found_batch"] != rows):
+            raise DestinationRefused("stopped_found_claim_scope")
+        def observe(current):
+            return current == record and _attest_found_after_locked(rows, targets, current, uid=uid)
+        if observe(record) is not True:
+            raise DestinationRefused("stopped_found_claim_postimage_changed")
+        self._written = observe
+
+    @property
+    def restoration_ready(self):
+        return self._restored is not None
+
+    def qualify_restored(self, record, raw, rows, targets, *, uid):
+        if (record["phase"] != "found-restoring" or self.store.read() != record or
+                _sha(raw) != record["found"]["plan_sha256"] or json.loads(raw)["found_batch"] != rows):
+            raise DestinationRefused("stopped_found_restore_scope")
+        def observe(current):
+            if current != record:
+                raise DestinationRefused("stopped_found_restore_owner_changed")
+            return _attest_found_restored_locked(rows, targets, current, uid=uid)
+        self._restored = (observe, observe(record))
+
+    def __call__(self, record):
+        from auto_detect_gui_hostlist import AUTO_LOCK
+        from shared_apply_operation import _stopped_found_prepared_image, _stopped_found_preimage_pin
+        from neutral_schema3_quiescent_preimage import _attest_stopped_found_file_locked
+        _assert_inherited_destination_fd(self.destination_fd, AUTO_LOCK, self.store.owner)
+        if (self.store.read() != record or record.get("stopped_predecessor") != self.marker or
+                _stopped_found_prepared_image(record) != self.prepared or self.attest() is not True):
+            return False
+        if (self._restored is not None and self._restored[0](record) != self._restored[1] or
+                self._written is not None and self._written(record) is not True):
+            return False
+        proof = _attest_stopped_found_file_locked(record, config_fd=self.config_fd,
+            config_digest=self.config_digest, recovery=type(self) is _StoppedFoundRestoreFileWitness)
+        marker = {k: v for k, v in self.marker.items() if k not in ("found_launch_claimed", "activated_sha256")}
+        result = (_stopped_found_preimage_pin(self.prepared, proof) == marker and
+                  self.attest() is True and self.store.read() == record and
+                  (self._restored is None or self._restored[0](record) == self._restored[1]) and
+                  (self._written is None or self._written(record) is True))
+        _assert_inherited_destination_fd(self.destination_fd, AUTO_LOCK, self.store.owner)
+        return result
+
+
+class _StoppedFoundRestoreFileWitness(_StoppedFoundFileWitness):
+    """Dedicated rollback witness; original WAL admits only restore transitions."""
+
+
+def _write_stopped_found_prelaunch_locked(operation_id: str, *, config_fd: int,
+                                          config_digest: str, destination_fd: int | None = None):
+    """Original CAS under original Config/P2; no installed caller or activation."""
+    from auto_detect_gui_hostlist import AUTO_LOCK
+    store, original, raw, rows, targets, attest = _read_native_found_wal_context(
+        operation_id, config_fd, running=False, stopped=True)
+    if (original["phase"] != "activating" or config_digest != original["detail"]["base"] or
+            not any(row[0] != row[1] for row in _qualified_shared_found_batch(rows).values())):
+        raise DestinationRefused("stopped_found_prelaunch_scope")
+    if destination_fd is not None and destination_fd in (config_fd, 9):
+        raise DestinationRefused("stopped_found_prelaunch_fd_scope")
+    with _original_destination_scope(AUTO_LOCK, 0, destination_fd, existing_only=True) as fd:
+        bound = _StoppedFoundFileWitness(store, original, attest, config_fd=config_fd,
+            config_digest=config_digest, destination_fd=fd)
+        if not bound(original):
+            raise DestinationRefused("stopped_found_prelaunch_owner_changed")
+        result = _write_shared_found_files_locked(store, original, raw, rows, targets,
+            attest, before_save=None, bound_attest=bound)
+        written = store.read()
+        if (written["phase"] != "found-files-written" or not bound(written) or
+                not _attest_found_after_locked(rows, targets, written, uid=0) or
+                not bound(written) or not _attest_found_after_locked(rows, targets, written, uid=0)):
+            raise DestinationRefused("stopped_found_prelaunch_postimage_refused")
+        # The last postimage observation is not a WAL ownership receipt.
+        # Recheck the sealed operation and the original P2 description before
+        # returning a nonterminal file receipt; do not repair a foreign WAL.
+        _assert_inherited_destination_fd(fd, AUTO_LOCK, store.owner)
+        if attest() is not True or store.read() != written:
+            raise DestinationRefused("stopped_found_prelaunch_postimage_refused")
+        return result
+
+
+def _claim_stopped_found_prelaunch_locked(operation_id: str, *, config_fd: int,
+                                          config_digest: str, destination_fd: int,
+                                          expected_record: dict | None = None):
+    """Durable private one-shot attempt; no physical action or Config save.
+
+    Require the original borrowed P2, and re-attest the inert owner and all
+    postimages in the original WAL writer. The claim is never a success
+    receipt, and an existing claim cannot be consumed a second time.
+    """
+    from auto_detect_gui_hostlist import AUTO_LOCK
+    if (type(destination_fd) is not int or destination_fd < 3 or
+            destination_fd in (config_fd, 9)):
+        raise DestinationRefused("stopped_found_claim_fd_scope")
+    _assert_inherited_destination_fd(destination_fd, AUTO_LOCK, 0)
+    store, original, raw, rows, targets, attest = _read_native_found_wal_context(
+        operation_id, config_fd, running=False, stopped=True)
+    if (original["phase"] != "found-files-written" or
+            (expected_record is not None and original != expected_record) or
+            "found_launch_claimed" in original["stopped_predecessor"] or
+            config_digest != original["detail"]["base"] or
+            not any(row[0] != row[1] for row in _qualified_shared_found_batch(rows).values())):
+        raise DestinationRefused("stopped_found_claim_scope")
+    bound = _StoppedFoundFileWitness(store, original, attest, config_fd=config_fd,
+        config_digest=config_digest, destination_fd=destination_fd)
+    bound.qualify_written(original, raw, rows, targets, uid=0)
+    if not bound(original):
+        raise DestinationRefused("stopped_found_claim_owner_changed")
+    claimed = store._claim_stopped_found_launch(original, raw, bound_attest=bound)
+    # The durable claim is consumed even if the following observation fails.
+    # Rebind to that exact claimed record and prove the same inert owner and
+    # attributed postimages under the original FD9/Config/P2 before returning.
+    # Never clear or repeat the claim on an uncertain acknowledgement.
+    after = _StoppedFoundFileWitness(store, claimed, attest, config_fd=config_fd,
+        config_digest=config_digest, destination_fd=destination_fd)
+    after.qualify_written(claimed, raw, rows, targets, uid=0, claimed=True)
+    store._attest_bound_found_checkpoint(claimed, after)
+    if attest() is not True or store.read() != claimed:
+        raise DestinationRefused("stopped_found_claim_outcome_uncertain")
+    _assert_inherited_destination_fd(destination_fd, AUTO_LOCK, 0)
+    return claimed
+
+
+def _claim_stopped_found_launch_shell_locked(operation_id: str, config_witness: str, *,
+                                              preimage, config_fd: int, destination_fd: int):
+    """Consume the original claim in the physical child, never in its parent.
+
+    Both exact STOPPED kernel preimages use the same original claim and
+    physical actuator. Cold-kernel initialization remains exclusively in
+    firewall_prepare after the claim; recovery retains the historical pin.
+    """
+    from auto_detect_gui_hostlist import AUTO_LOCK
+    from neutral_schema3_quiescent_preimage import QuiescentPreimage
+    from shared_apply_operation import (_config_observation_witness,
+        _stopped_found_prepared_image, _stopped_found_preimage_pin)
+
+    if (type(config_fd) is not int or config_fd != 4 or
+            type(destination_fd) is not int or not 5 <= destination_fd <= 8 or
+            type(preimage) is not QuiescentPreimage or
+            preimage.kernel_state not in ("native-managed-kernel-empty", "native-kernel-absent")):
+        raise DestinationRefused("stopped_found_launch_shell_scope")
+    _assert_inherited_destination_fd(destination_fd, AUTO_LOCK, 0)
+    store, original, raw, rows, targets, attest = _read_native_found_wal_context(
+        operation_id, config_fd, running=False, stopped=True)
+    base = original["detail"]["base"]
+    if (original["phase"] != "found-files-written" or
+            original["stopped_predecessor"] != _stopped_found_preimage_pin(
+                _stopped_found_prepared_image(original), preimage) or
+            config_witness != _config_observation_witness(original["detail"],
+                original["found"]["plan_sha256"], base) or
+            store.read() != original or attest() is not True):
+        raise DestinationRefused("stopped_found_launch_shell_owner_changed")
+    claimed = _claim_stopped_found_prelaunch_locked(operation_id, config_fd=config_fd,
+        config_digest=base, destination_fd=destination_fd, expected_record=original)
+    expected = {**original, "stopped_predecessor": {
+        **original["stopped_predecessor"], "found_launch_claimed": True}}
+    if claimed != expected or store.read() != expected or attest() is not True:
+        raise DestinationRefused("stopped_found_launch_shell_outcome_uncertain")
+    _assert_inherited_destination_fd(destination_fd, AUTO_LOCK, 0)
+    return claimed
+
+
+def _run_stopped_found_activation_locked(operation_id: str, *, preimage,
+                                          config_fd: int, config_digest: str,
+                                          destination_fd: int, before_save=None):
+    """One original STOPPED+ON Found attempt under continuous parent P2.
+
+    Write attributed postimages, let the original physical child consume
+    the one-shot claim, then independently read the staged native owner.
+    Optional original Config owner callback follows the durable save intent
+    under the same P2. It may release FD4; no Config re-lock in this scope.
+    No public completion. Any uncertain reply leaves the WAL pending.
+    """
+    from dataclasses import asdict
+    from auto_detect_gui_hostlist import AUTO_LOCK
+    from neutral_schema3_quiescent_preimage import (QuiescentPreimage, SCRIPT,
+        _run_bound_restore_joined, _attest_stopped_found_staged_locked,
+        _StoppedFoundStagedEvidence)
+    from shared_apply_operation import (_config_observation_witness,
+        _stopped_found_prepared_image, _stopped_found_preimage_pin)
+
+    if ((before_save is not None and not callable(before_save)) or
+            type(config_fd) is not int or config_fd != 4 or
+            type(destination_fd) is not int or destination_fd < 3 or
+            destination_fd in (config_fd, 9) or type(preimage) is not QuiescentPreimage or
+            preimage.kernel_state not in ("native-managed-kernel-empty", "native-kernel-absent")):
+        raise DestinationRefused("stopped_found_activation_scope")
+    _assert_inherited_destination_fd(destination_fd, AUTO_LOCK, 0)
+    store, original, raw, rows, targets, attest = _read_native_found_wal_context(
+        operation_id, config_fd, running=False, stopped=True)
+    base = original["detail"]["base"]
+    prepared = _stopped_found_prepared_image(original)
+    marker = _stopped_found_preimage_pin(prepared, preimage)
+    if (original["phase"] != "activating" or config_digest != base or
+            original["stopped_predecessor"] != marker or
+            store.read() != original or attest() is not True):
+        raise DestinationRefused("stopped_found_activation_owner_changed")
+    borrowed = (destination_fd if 5 <= destination_fd <= 8 else
+                fcntl.fcntl(destination_fd, fcntl.F_DUPFD_CLOEXEC, 5))
+    try:
+        if not 5 <= borrowed <= 8:
+            raise DestinationRefused("stopped_found_activation_fd_capacity")
+        _assert_inherited_destination_fd(borrowed, AUTO_LOCK, 0)
+        _write_stopped_found_prelaunch_locked(operation_id, config_fd=config_fd,
+            config_digest=base, destination_fd=borrowed)
+        written = store.read()
+        if (written["phase"] != "found-files-written" or
+                _stopped_found_prepared_image(written) != prepared or
+                written["stopped_predecessor"] != marker or attest() is not True or
+                not _attest_found_after_locked(rows, targets, written, uid=0)):
+            raise DestinationRefused("stopped_found_activation_postimage_changed")
+        witness = _config_observation_witness(written["detail"], written["found"]["plan_sha256"], base)
+        command = ("/bin/sh", str(SCRIPT / "zapret_service.sh"),
+            "shared-apply-stopped-bound-physical", operation_id, witness, f"--found-fd={borrowed}")
+        try:
+            reply = _run_bound_restore_joined(command, pass_fds=(9, config_fd, borrowed),
+                budget=120, capture_output=True, input_data=json.dumps(asdict(preimage),
+                    sort_keys=True, separators=(",", ":"), ensure_ascii=True,
+                    allow_nan=False).encode("ascii"))
+        except (OSError, subprocess.SubprocessError):
+            raise DestinationRefused("stopped_found_activation_outcome_uncertain") from None
+        if reply.returncode != 0 or reply.stdout != b"stopped-bound-found-physical=staged\n":
+            raise DestinationRefused("stopped_found_activation_outcome_uncertain")
+        expected = {**written, "stopped_predecessor": {**marker, "found_launch_claimed": True}}
+        if store.read() != expected:
+            raise DestinationRefused("stopped_found_activation_owner_changed")
+        evidence = _attest_stopped_found_staged_locked(expected, preimage=preimage,
+            config_fd=config_fd, config_digest=base, destination_fd=borrowed)
+        if (type(evidence) is not _StoppedFoundStagedEvidence or evidence.authorization != "NONE" or
+                evidence.runtime.running is None or evidence.runtime.kernel_state != "native-managed-kernel-staged" or
+                store.read() != expected or attest() is not True):
+            raise DestinationRefused("stopped_found_activation_readback_refused")
+        _assert_inherited_destination_fd(borrowed, AUTO_LOCK, 0)
+        if before_save is not None:
+            saving = _begin_stopped_found_config_locked(operation_id, witness,
+                preimage=preimage, config_fd=config_fd, destination_fd=borrowed,
+                expected_receipt=evidence)
+            if store.read() != saving:
+                raise DestinationRefused("stopped_found_config_owner_changed")
+            before_save()
+            # Config::save may release the original Config descriptor.
+            # Only the parent P2 and unchanged durable WAL are checked here.
+            _assert_inherited_destination_fd(borrowed, AUTO_LOCK, 0)
+            if store.read() != saving:
+                raise DestinationRefused("stopped_found_config_owner_changed")
+            return saving, evidence
+        return expected, evidence
+    finally:
+        if borrowed != destination_fd:
+            os.close(borrowed)
+
+
+def _restore_stopped_found_prelaunch_locked(operation_id: str, *, config_fd: int,
+                                            config_digest: str, destination_fd: int | None = None):
+    """Restore attributed files and prove the unchanged inert original owner.
+
+    Only the prelaunch scope is admitted; an installed/started successor needs
+    its own physical restoration, not this file-only continuation.
+    """
+    from auto_detect_gui_hostlist import AUTO_LOCK
+    store, original, raw, rows, targets, attest = _read_native_found_wal_context(
+        operation_id, config_fd, running=False, stopped=True)
+    if (config_digest != original["detail"]["base"] or
+            not any(row[0] != row[1] for row in _qualified_shared_found_batch(rows).values()) or
+            destination_fd is not None and destination_fd in (config_fd, 9)):
+        raise DestinationRefused("stopped_found_restore_scope")
+    with _original_destination_scope(AUTO_LOCK, 0, destination_fd, existing_only=True) as fd:
+        return _restore_stopped_found_files_locked(store, original, raw, rows, targets, attest,
+            config_fd=config_fd, config_digest=config_digest, destination_fd=fd)
+
+
+def _restore_stopped_found_files_locked(store, original, raw, rows, targets, attest, *,
+                                        config_fd, config_digest, destination_fd):
+    """Complete only the exact old owner and file obligation already in scope."""
+    bound = _StoppedFoundRestoreFileWitness(store, original, attest, config_fd=config_fd,
+        config_digest=config_digest, destination_fd=destination_fd)
+    if not bound(original):
+        raise DestinationRefused("stopped_found_restore_owner_changed")
+    restored = _restore_found_preimages_locked(rows, targets, store=store, record=original,
+        plan_bytes=raw, uid=0, attest=attest, bound_attest=bound)
+    bound.qualify_restored(restored, raw, rows, targets, uid=0)
+    return store._finish_stopped_found_prelaunch_rollback(restored, raw, bound_attest=bound)
+
+
+class _StoppedFoundInstalledTreeWitness:
+    """Exact installed and backup image; only the initial rollback WAL transition."""
+    def __init__(self, store, original, rows, targets, attest, *, config_fd,
+                 config_digest, destination_fd):
+        self.store, self.original, self.rows, self.targets = store, original, rows, targets
+        self.attest, self.config_fd = attest, config_fd
+        self.config_digest, self.destination_fd = config_digest, destination_fd
+        self.intent = {**original, "phase": "found-restoring", "found": {
+            **original["found"], "restoring": {}}}
+        self.first = self._observe(original, pending=False)
+
+    def _observe(self, record, *, pending):
+        from auto_detect_gui_hostlist import AUTO_LOCK
+        from neutral_schema3_quiescent_preimage import (
+            _StoppedFoundInstalledTreeEvidence, _attest_stopped_found_installed_tree_locked,
+            _attest_stopped_found_installed_restore_intent_locked)
+        _assert_inherited_destination_fd(self.destination_fd, AUTO_LOCK, self.store.owner)
+        if (record != (self.intent if pending else self.original) or
+                self.store.read() != record or self.attest() is not True or
+                not _attest_found_after_locked(self.rows, self.targets, record, uid=0)):
+            raise DestinationRefused("stopped_found_installed_restore_owner_changed")
+        reader = (_attest_stopped_found_installed_restore_intent_locked if pending else
+                  _attest_stopped_found_installed_tree_locked)
+        evidence = reader(record, config_fd=self.config_fd, config_digest=self.config_digest)
+        if (type(evidence) is not _StoppedFoundInstalledTreeEvidence or
+                evidence.authorization != "NONE" or
+                not _attest_found_after_locked(self.rows, self.targets, record, uid=0) or
+                self.attest() is not True or self.store.read() != record):
+            raise DestinationRefused("stopped_found_installed_restore_owner_changed")
+        _assert_inherited_destination_fd(self.destination_fd, AUTO_LOCK, self.store.owner)
+        return evidence
+
+    def __call__(self, record):
+        return self._observe(record, pending=False) == self.first
+
+    def attest_intent(self, record):
+        if self._observe(record, pending=True) != self.first:
+            raise DestinationRefused("stopped_found_installed_restore_proof_changed")
+
+
+def _restore_stopped_found_installed_locked(operation_id: str, *, config_fd: int,
+                                             config_digest: str, destination_fd: int):
+    """Private exact inert tree recovery; reuse original WAL and atomic restore.
+
+    Persist restoration intent before the only tree action. On a subsequent
+    invocation the original inert file continuation must prove the old tree
+    is already restored; an installed candidate is never acted on twice.
+    No launch, Config write, kernel mutation, or public recovery dispatch.
+    """
+    import subprocess
+    from auto_detect_gui_hostlist import AUTO_LOCK
+    from neutral_schema3_quiescent_preimage import COMMON_ACTIVE, SCRIPT, _run_bound_restore_joined
+    if (type(destination_fd) is not int or destination_fd < 3 or
+            destination_fd in (config_fd, 9)):
+        raise DestinationRefused("stopped_found_installed_restore_fd_scope")
+    _assert_inherited_destination_fd(destination_fd, AUTO_LOCK, 0)
+    store, original, raw, rows, targets, attest = _read_native_found_wal_context(
+        operation_id, config_fd, running=False, stopped=True)
+    if (config_digest != original["detail"]["base"] or
+            original["phase"] not in ("found-files-written", "found-config-saving", "found-restoring") or
+            (original["phase"] == "found-config-saving" and
+             original["detail"]["base"] == original["detail"]["candidate"]) or
+            original["stopped_predecessor"].get("found_launch_claimed") is not True or
+            not any(row[0] != row[1] for row in _qualified_shared_found_batch(rows).values())):
+        raise DestinationRefused("stopped_found_installed_restore_scope")
+    pending = original
+    if original["phase"] in ("found-files-written", "found-config-saving"):
+        bound = _StoppedFoundInstalledTreeWitness(store, original, rows, targets, attest,
+            config_fd=config_fd, config_digest=config_digest, destination_fd=destination_fd)
+        if original["phase"] == "found-config-saving":
+            # The installed-tree witness independently proved the distinct
+            # prior image under FD4. Preserve the spent activation pin and
+            # transition directly to rollback; never reopen forward phases.
+            pending = store._persist_found_checkpoint(original, bound.intent, bound)
+        else:
+            pending = store.record_found_rollback(original, raw, bound_attest=bound)
+        bound.attest_intent(pending)
+        backup = COMMON_ACTIVE.with_name("runtime-v2-backups") / (
+            COMMON_ACTIVE.name + "-" + operation_id)
+        try:
+            reply = _run_bound_restore_joined(("/bin/sh", "-c",
+                '. "$1"; . "$2"; atomic_restore_tree "$3" "$4"',
+                "zapret-stopped-found-restore", str(SCRIPT / "backend/common.sh"),
+                str(SCRIPT / "backend/atomic.sh"), str(COMMON_ACTIVE), str(backup)),
+                pass_fds=(9, config_fd, destination_fd), budget=20)
+        except (OSError, subprocess.SubprocessError):
+            raise DestinationRefused("stopped_found_installed_restore_outcome_uncertain") from None
+        if reply.returncode != 0:
+            raise DestinationRefused("stopped_found_installed_restore_failed")
+        _assert_inherited_destination_fd(destination_fd, AUTO_LOCK, 0)
+        if store.read() != pending or attest() is not True:
+            raise DestinationRefused("stopped_found_installed_restore_owner_changed")
+    # The existing continuation verifies the actual restored old tree and
+    # attributed files under the same borrowed lock before terminal WAL.
+    return _restore_stopped_found_files_locked(store, pending, raw, rows, targets, attest,
+        config_fd=config_fd, config_digest=config_digest, destination_fd=destination_fd)
+
+
+def _guard_stopped_found_quiesce_locked(operation_id: str, config_witness: str, *,
+                                          config_fd: int, destination_fd: int, preimage):
+    """Original in-flight STOPPED owner, not a cold recovery selector."""
+    from auto_detect_gui_hostlist import AUTO_LOCK
+    from neutral_schema3_quiescent_preimage import _attest_stopped_found_rollback_locked
+    from shared_apply_operation import _config_observation_witness
+
+    if (type(config_fd) is not int or config_fd != 4 or
+            type(destination_fd) is not int or not 5 <= destination_fd <= 8):
+        raise DestinationRefused("stopped_found_quiesce_fd_scope")
+    _assert_inherited_destination_fd(destination_fd, AUTO_LOCK, 0)
+    store, original, raw, rows, targets, attest = _read_native_found_wal_context(
+        operation_id, config_fd, running=False, stopped=True)
+    base = original["detail"]["base"]
+    if (original["phase"] not in ("found-files-written", "found-config-saving") or
+            (original["phase"] == "found-config-saving" and base == original["detail"]["candidate"]) or
+            original["stopped_predecessor"].get("found_launch_claimed") is not True or
+            config_witness != _config_observation_witness(original["detail"],
+                original["found"]["plan_sha256"], base)):
+        raise DestinationRefused("stopped_found_quiesce_scope")
+    result = _attest_stopped_found_rollback_locked(original, preimage=preimage,
+        config_fd=config_fd, config_digest=base, destination_fd=destination_fd)
+    if store.read() != original or attest() is not True:
+        raise DestinationRefused("stopped_found_quiesce_owner_changed")
+    _assert_inherited_destination_fd(destination_fd, AUTO_LOCK, 0)
+    return original, result
+
+
+def _restore_stopped_found_candidate_locked(operation_id: str, *, preimage,
+                                               config_fd: int, config_digest: str,
+                                               destination_fd: int):
+    """One original STOPPED rollback: quiesce, restore tree and Found, finish WAL.
+
+    The native child receives the original preimage, not permission to
+    reconstruct it after installation. Keep the caller's P2 OFD held until
+    the child joins and terminal readback is complete. No new launch or
+    Config save; a lost child reply is not a successful restoration.
+    """
+    from dataclasses import asdict, replace
+    from auto_detect_gui_hostlist import AUTO_LOCK
+    from neutral_schema3_quiescent_preimage import (
+        QuiescentPreimage, SCRIPT, _run_bound_restore_joined)
+    from shared_apply_operation import (_config_observation_witness,
+        _stopped_found_prepared_image, _stopped_found_preimage_pin)
+
+    if (type(config_fd) is not int or config_fd != 4 or
+            type(destination_fd) is not int or destination_fd < 3 or
+            destination_fd in (config_fd, 9) or type(preimage) is not QuiescentPreimage):
+        raise DestinationRefused("stopped_found_candidate_restore_fd_scope")
+    _assert_inherited_destination_fd(destination_fd, AUTO_LOCK, 0)
+    store, original, raw, rows, targets, attest = _read_native_found_wal_context(
+        operation_id, config_fd, running=False, stopped=True)
+    if (config_digest != original["detail"]["base"] or
+            original["phase"] not in ("found-files-written", "found-config-saving", "found-restoring") or
+            (original["phase"] == "found-config-saving" and
+             original["detail"]["base"] == original["detail"]["candidate"]) or
+            {k: v for k, v in original["stopped_predecessor"].items() if k != "activated_sha256"} != {
+                **_stopped_found_preimage_pin(_stopped_found_prepared_image(original), preimage),
+                "found_launch_claimed": True}):
+        raise DestinationRefused("stopped_found_candidate_restore_scope")
+    # The existing durable tree-restore intent is never rewound. Its
+    # continuation must prove the old tree is already restored.
+    if original["phase"] == "found-restoring":
+        return _restore_stopped_found_installed_locked(operation_id, config_fd=config_fd,
+            config_digest=config_digest, destination_fd=destination_fd)
+    borrowed = (destination_fd if 5 <= destination_fd <= 8 else
+                fcntl.fcntl(destination_fd, fcntl.F_DUPFD_CLOEXEC, 5))
+    try:
+        if not 5 <= borrowed <= 8:
+            raise DestinationRefused("stopped_found_quiesce_fd_capacity")
+        witness = _config_observation_witness(original["detail"],
+            original["found"]["plan_sha256"], config_digest)
+        def observe():
+            current, value = _guard_stopped_found_quiesce_locked(operation_id, witness,
+                config_fd=config_fd, destination_fd=borrowed, preimage=preimage)
+            if current != original or store.read() != original:
+                raise DestinationRefused("stopped_found_quiesce_owner_changed")
+            return value
+
+        empty = ("native-managed-kernel-empty", "native-kernel-absent")
+        before = observe()
+        if before.runtime.running is not None or before.runtime.kernel_state not in empty:
+            command = ("/bin/sh", str(SCRIPT / "zapret_service.sh"),
+                "shared-apply-stopped-bound-restore-physical", operation_id, witness,
+                f"--found-quiesce-fd={borrowed}")
+            try:
+                reply = _run_bound_restore_joined(command, pass_fds=(9, config_fd, borrowed),
+                    budget=120, capture_output=True, input_data=json.dumps(asdict(preimage),
+                        sort_keys=True, separators=(",", ":"), ensure_ascii=True,
+                        allow_nan=False).encode("ascii"))
+            except (OSError, subprocess.SubprocessError):
+                raise DestinationRefused("stopped_found_quiesce_outcome_uncertain") from None
+            if (reply.returncode != 0 or
+                    reply.stdout != b"stopped-bound-found-physical=quiescent\n"):
+                raise DestinationRefused("stopped_found_quiesce_outcome_uncertain")
+            after = observe()
+            if (after.runtime.running is not None or after.process_identity is not None or
+                    after.runtime.kernel_state not in empty or
+                    after.runtime != replace(before.runtime, running=None,
+                                               kernel_state=after.runtime.kernel_state)):
+                raise DestinationRefused("stopped_found_quiesce_readback_refused")
+        # Original physical reader, tree intent, atomic restore and file WAL
+        # recheck the inert predecessor independently before terminal success.
+        return _restore_stopped_found_installed_locked(operation_id, config_fd=config_fd,
+            config_digest=config_digest, destination_fd=borrowed)
+    finally:
+        if borrowed != destination_fd:
+            os.close(borrowed)
+
+
+def _write_running_found_prelaunch_locked(operation_id: str, *, config_fd: int,
+                                          config_digest: str, queue_fd: int | None = None,
+                                          destination_fd: int | None = None) -> dict:
+    """Join original D15 physical proof and original P2 writer, no launch.
+
+    The caller owns FD9 and inherited native Config/P2a. This private
+    checkpoint acquires the original destination lock exactly once, or
+    borrows the parent's already-held P2 through the D16 handoff. No
+    old native Found save/recovery entry accepts the combined record.
+    No CLI currently selects this function.
+    """
+    from neutral_schema3_previous_physical import (
+        RunningBoundCutoverReceipt, _attest_running_found_prelaunch_locked)
+    from auto_detect_effective_known import _verify_planned_preimages_locked
+    from auto_detect_gui_hostlist import AUTO_LOCK
+    from auto_detect_owned_sources import OWNED_ROOT, read_owned
+    from shared_apply_operation import _validate_record
+
+    store, original, raw, rows, targets, attest = _read_native_found_wal_context(
+        operation_id, config_fd, running=True)
+    _validate_record(original)
+    if (original["phase"] != "activating" or config_digest != original["detail"]["base"] or
+            "running_predecessor" not in original):
+        raise DestinationRefused("running_found_prelaunch_scope")
+    verified = _qualified_shared_found_batch(rows)
+    if not any(row[0] != row[1] for row in verified.values()):
+        raise DestinationRefused("running_found_change_required")
+    if destination_fd is not None and (type(destination_fd) is not int or
+            destination_fd < 3 or destination_fd in (9, config_fd, queue_fd)):
+        raise DestinationRefused("running_found_prelaunch_gui_fd_scope")
+    with _original_destination_scope(AUTO_LOCK, 0, destination_fd):
+        original_witness = _bound_found_native_witness(store, original, attest)
+        if original_witness is None or not original_witness(original):
+            raise DestinationRefused("running_found_prelaunch_owner_changed")
+
+        def physical(current):
+            value = _attest_running_found_prelaunch_locked(current, config_fd=config_fd,
+                config_digest=config_digest, queue_fd=queue_fd)
+            if (type(value) is not RunningBoundCutoverReceipt or
+                    value.generation != operation_id or
+                    value.root_sha256 != original["manifest"]["root_sha256"] or
+                    value.config_base_sha256 != config_digest or
+                    value.backup_sha256 != original["running_predecessor"]["release_sha256"] or
+                    value.enabled is not True or value.running is not None or
+                    value.executable_identity is not None or
+                    value.kernel_state != "native-managed-kernel-prior-quiescent"):
+                raise DestinationRefused("running_found_prelaunch_physical_refused")
+            return value
+
+        _verify_planned_preimages_locked(verified, targets, owned_root=OWNED_ROOT, owner_uid=0)
+        first = physical(original)
+
+        def bound(current):
+            if destination_fd is not None:
+                _assert_inherited_destination_fd(destination_fd, AUTO_LOCK, 0)
+            return original_witness(current) and physical(current) == first
+
+        if not bound(original):
+            raise DestinationRefused("running_found_prelaunch_physical_changed")
+        result = _write_shared_found_files_locked(store, original, raw, rows, targets,
+            attest, before_save=None, bound_attest=bound)
+        written = store.read()
+        if (type(written) is not dict or written["phase"] != "found-files-written" or
+                not bound(written) or not _attest_found_after_locked(rows, targets, written, uid=0)):
+            raise DestinationRefused("running_found_prelaunch_postimage_refused")
+        owned = read_owned(OWNED_ROOT, owner_uid=0)
+        if (owned is None or any(owned[name].encode() != verified[name][1]
+                                  for name in ("youtube", "user")) or
+                not bound(written) or not _attest_found_after_locked(rows, targets, written, uid=0)):
+            raise DestinationRefused("running_found_prelaunch_postimage_changed")
+        return result
+
+
+def _guard_running_found_prelaunch_locked(operation_id: str, config_witness: str, *,
+                                          config_fd: int, destination_fd: int,
+                                          queue_fd: int | None = None):
+    return _with_running_found_prelaunch_locked(operation_id, config_witness,
+        config_fd=config_fd, destination_fd=destination_fd, queue_fd=queue_fd, claim=False)
+
+
+def _claim_running_found_launch_locked(operation_id: str, config_witness: str, *,
+                                        config_fd: int, destination_fd: int,
+                                        queue_fd: int | None = None):
+    """Original WAL consumes D16 once; caller must retain all original locks."""
+    return _with_running_found_prelaunch_locked(operation_id, config_witness,
+        config_fd=config_fd, destination_fd=destination_fd, queue_fd=queue_fd, claim=True)
+
+
+def _with_running_found_prelaunch_locked(operation_id: str, config_witness: str, *,
+                                          config_fd: int, destination_fd: int,
+                                          queue_fd: int | None, claim: bool):
+    """Private D15 to D16 read-only handoff, under the same original P2 OFD.
+
+    The three attributed postimages, old backup, quiescent process census,
+    prior IPFW state and native base Config must still agree. This guard
+    does not launch, authorize Config save or acquire P2. Only the private
+    claim caller may persist the original one-shot WAL checkpoint.
+    """
+    from auto_detect_gui_hostlist import AUTO_LOCK
+    from neutral_schema3_previous_physical import (
+        RunningBoundCutoverReceipt, _attest_running_found_prelaunch_locked)
+    from neutral_schema3_quiescent_preimage import (
+        _sealed_candidate_wan, _require_candidate_wan_address)
+    from neutral_schema3_saved_wan_preimage import _native_wan_locked
+    from neutral_shared_apply_source_gate import _read, MAX_FILE
+    from shared_apply_operation import _validate_record, _config_observation_witness
+    from shared_apply_seal import WORK
+
+    if (type(config_fd) is not int or config_fd != 4 or
+            (queue_fd is not None and (type(queue_fd) is not int or queue_fd != 3)) or
+            type(destination_fd) is not int or destination_fd < 3 or
+            destination_fd in (9, config_fd, queue_fd)):
+        raise DestinationRefused("running_found_launch_gui_fd_scope")
+    _assert_inherited_destination_fd(destination_fd, AUTO_LOCK, 0)
+    store, original, raw, rows, targets, attest = _read_native_found_wal_context(
+        operation_id, config_fd, running=True)
+    _validate_record(original)
+    base = original["detail"]["base"]
+    if (original["phase"] != "found-files-written" or "running_predecessor" not in original or
+            "found_launch_claimed" in original["running_predecessor"] or
+            config_witness != _config_observation_witness(original["detail"],
+                original["found"]["plan_sha256"], base) or
+            not any(row[0] != row[1] for row in _qualified_shared_found_batch(rows).values())):
+        raise DestinationRefused("running_found_launch_base_scope")
+    witness = _bound_found_native_witness(store, original, attest)
+
+    def observe(current):
+        _assert_inherited_destination_fd(destination_fd, AUTO_LOCK, 0)
+        if (witness is None or not witness(current) or
+                not _attest_found_after_locked(rows, targets, current, uid=0)):
+            raise DestinationRefused("running_found_launch_postimage_changed")
+        value = _attest_running_found_prelaunch_locked(current, config_fd=config_fd,
+            config_digest=base, queue_fd=queue_fd)
+        old_wan = json.loads(_read(WORK / current["previous"]["id"] / "release" /
+                                  "voice-plan.json", 0, MAX_FILE))["capture"]["wan"]
+        new_wan = json.loads(_read(WORK / current["detail"]["id"] / "release" /
+                                  "voice-plan.json", 0, MAX_FILE))["capture"]["wan"]
+        resolved = _sealed_candidate_wan(current, parent=WORK, owner_uid=0,
+                                         config_fd=config_fd, inert=True)
+        _require_candidate_wan_address(resolved)
+        if (type(value) is not RunningBoundCutoverReceipt or
+                value.generation != operation_id or
+                value.root_sha256 != original["manifest"]["root_sha256"] or
+                value.config_base_sha256 != base or
+                value.backup_sha256 != original["running_predecessor"]["release_sha256"] or
+                value.enabled is not True or value.running is not None or
+                value.executable_identity is not None or
+                value.kernel_state != "native-managed-kernel-prior-quiescent" or
+                _native_wan_locked(config_fd) != old_wan or resolved != new_wan or not witness(current) or
+                not _attest_found_after_locked(rows, targets, current, uid=0)):
+            raise DestinationRefused("running_found_launch_physical_refused")
+        _assert_inherited_destination_fd(destination_fd, AUTO_LOCK, 0)
+        return value
+
+    first = observe(original)
+    if claim:
+        claimed = store._claim_running_found_launch(original, raw, config_fd=config_fd,
+            config_digest=base, first=first, observe=observe)
+        _assert_inherited_destination_fd(destination_fd, AUTO_LOCK, 0)
+        if store.read() != claimed or attest() is not True:
+            raise DestinationRefused("running_found_launch_claim_uncertain")
+        return claimed, first
+    store._attest_bound_found_checkpoint(original, lambda current: observe(current) == first)
+    _assert_inherited_destination_fd(destination_fd, AUTO_LOCK, 0)
+    return original, first
+
+
+def _attest_running_found_staged_locked(operation_id: str, config_witness: str, *,
+                                        config_fd: int, destination_fd: int,
+                                        queue_fd: int | None = None, rollback: bool = False,
+                                        config_stage: str | None = None):
+    """Private D20 readback; retain both obligations and all original locks.
+
+    Forward requires a live staged owner and candidate WAN readiness.
+    Rollback instead proves a complete prior/staged kernel and exact live
+    or absent candidate; loss of candidate WAN must not block recovery.
+    Neither observation writes WAL or Config.
+    """
+    from auto_detect_gui_hostlist import AUTO_LOCK
+    from neutral_schema3_previous_physical import (
+        RunningBoundCutoverReceipt, PriorRunningToken, CandidateEngineOnlyToken,
+        _observe_running_bound_cutover_locked)
+    from neutral_schema3_quiescent_preimage import (
+        _sealed_candidate_wan, _require_candidate_wan_address)
+    from neutral_schema3_saved_wan_preimage import _native_wan_locked
+    from neutral_shared_apply_source_gate import _read, MAX_FILE
+    from shared_apply_operation import _validate_record, _config_observation_witness
+    from shared_apply_seal import WORK
+
+    if (config_stage not in (None, "confirm", "saved", "final") or
+            (rollback and config_stage is not None) or
+            type(rollback) is not bool or type(config_fd) is not int or config_fd != 4 or
+            (queue_fd is not None and (type(queue_fd) is not int or queue_fd != 3)) or
+            type(destination_fd) is not int or destination_fd < 3 or
+            destination_fd in (9, config_fd, queue_fd)):
+        raise DestinationRefused("running_found_staged_gui_fd_scope")
+    _assert_inherited_destination_fd(destination_fd, AUTO_LOCK, 0)
+    store, original, raw, rows, targets, attest = _read_native_found_wal_context(
+        operation_id, config_fd, running=True)
+    _validate_record(original)
+    base = original["detail"]["base"]
+    expected_phase = {None: "found-files-written", "confirm": "found-config-saving",
+                      "saved": "found-config-saved", "final": "found-config-saved"}[config_stage]
+    if (rollback and original["phase"] == "found-config-saving" and
+            base != original["detail"]["candidate"]):
+        expected_phase = "found-config-saving"
+    observed_config = base if config_stage is None else original["detail"]["candidate"]
+    physical_stage = "rollback-candidate" if rollback else (
+        "staged" if config_stage in (None, "confirm") else config_stage)
+    if (original["phase"] != expected_phase or "running_predecessor" not in original or
+            original["running_predecessor"].get("found_launch_claimed") is not True or
+            config_witness != _config_observation_witness(original["detail"],
+                original["found"]["plan_sha256"], observed_config) or
+            not any(row[0] != row[1] for row in _qualified_shared_found_batch(rows).values())):
+        raise DestinationRefused("running_found_staged_base_scope")
+    witness = _bound_found_native_witness(store, original, attest)
+
+    def observe(current):
+        _assert_inherited_destination_fd(destination_fd, AUTO_LOCK, 0)
+        if (witness is None or not witness(current) or
+                not _attest_found_after_locked(rows, targets, current, uid=0)):
+            raise DestinationRefused("running_found_staged_postimage_changed")
+        value = _observe_running_bound_cutover_locked(current, config_fd=config_fd,
+            config_digest=observed_config, stage=physical_stage,
+            queue_fd=queue_fd, found_prelaunch=True)
+        old_wan = json.loads(_read(WORK / current["previous"]["id"] / "release" /
+                                  "voice-plan.json", 0, MAX_FILE))["capture"]["wan"]
+        if not rollback:
+            new_wan = json.loads(_read(WORK / current["detail"]["id"] / "release" /
+                                      "voice-plan.json", 0, MAX_FILE))["capture"]["wan"]
+            resolved = _sealed_candidate_wan(current, parent=WORK, owner_uid=0,
+                                             config_fd=config_fd, inert=True)
+            _require_candidate_wan_address(resolved)
+        else:
+            new_wan = resolved = None
+        if (type(value) is not RunningBoundCutoverReceipt or
+                value.generation != operation_id or
+                value.root_sha256 != original["manifest"]["root_sha256"] or
+                value.config_base_sha256 != base or
+                value.backup_sha256 != original["running_predecessor"]["release_sha256"] or
+                value.enabled is not True or
+                not ((type(value.running) is PriorRunningToken and
+                      type(value.executable_identity) is tuple) or
+                     (rollback and ((type(value.running) is CandidateEngineOnlyToken and
+                                     type(value.executable_identity) is tuple) or
+                                    (value.running is None and value.executable_identity is None)))) or
+                value.kernel_state not in (("native-managed-kernel-prior", "native-managed-kernel-staged")
+                                           if rollback else ("native-managed-kernel-" + physical_stage,)) or
+                _native_wan_locked(config_fd) != (old_wan if config_stage is None else new_wan) or
+                resolved != new_wan or
+                not witness(current) or
+                not _attest_found_after_locked(rows, targets, current, uid=0)):
+            raise DestinationRefused("running_found_staged_physical_refused")
+        if config_stage is not None:
+            from dataclasses import replace
+            from neutral_shared_apply_source_gate import _managed_handoff_digest
+            if _managed_handoff_digest(replace(value, kernel_state="native-managed-kernel-staged")) != original["running_predecessor"]["activated_sha256"]:
+                raise DestinationRefused("running_found_config_staged_pin_changed")
+        _assert_inherited_destination_fd(destination_fd, AUTO_LOCK, 0)
+        return value
+
+    first = observe(original)
+    store._attest_bound_found_checkpoint(original, lambda current: observe(current) == first)
+    _assert_inherited_destination_fd(destination_fd, AUTO_LOCK, 0)
+    return original, first
+
+
+def _stopped_found_activation_digest(evidence) -> str:
+    """Keep the original physical identity across Config and cleanup readback."""
+    from dataclasses import replace
+    from neutral_shared_apply_source_gate import _managed_handoff_digest
+    from neutral_schema3_quiescent_preimage import _StoppedFoundStagedEvidence
+
+    if type(evidence) is not _StoppedFoundStagedEvidence or evidence.authorization != "NONE":
+        raise DestinationRefused("stopped_found_config_activation_scope")
+    runtime = replace(evidence.runtime, kernel_state="native-managed-kernel-staged",
+                      observed_config_sha256=evidence.runtime.config_base_sha256)
+    return _managed_handoff_digest(replace(evidence, runtime=runtime))
+
+
+class _StoppedFoundConfigWitness:
+    """One original joined Config checkpoint; never a file/Start permit."""
+    def __init__(self, store, record, evidence, observe, stage):
+        self.store, self.record, self.evidence = store, record, evidence
+        self.observe, self.stage = observe, stage
+
+    def __call__(self, record):
+        return (record == self.record and self.store.read() == record and
+                self.observe() == (record, self.evidence) and self.store.read() == record)
+
+    def transition(self, before, after):
+        if before != self.record:
+            return False
+        if self.stage is None and before["phase"] == "found-files-written":
+            expected = {**before, "phase": "found-config-saving", "stopped_predecessor": {
+                **before["stopped_predecessor"],
+                "activated_sha256": _stopped_found_activation_digest(self.evidence)}}
+        elif self.stage == "confirm" and before["phase"] == "found-config-saving":
+            expected = {**before, "phase": "found-config-saved"}
+        elif self.stage == "final" and before["phase"] == "found-config-saved":
+            expected = {k: v for k, v in before.items() if k not in ("found", "stopped_predecessor")}
+            expected["phase"] = "committed"
+        else:
+            return False
+        return after == expected
+
+
+def _observe_stopped_found_config_locked(operation_id: str, config_witness: str, *,
+                                          preimage, config_fd: int, destination_fd: int,
+                                          stage: str | None = None):
+    from auto_detect_gui_hostlist import AUTO_LOCK
+    from neutral_schema3_quiescent_preimage import (
+        _attest_stopped_found_staged_locked, _StoppedFoundStagedEvidence)
+    from shared_apply_operation import _validate_record, _config_observation_witness
+
+    if (stage not in (None, "confirm", "saved", "final") or type(config_fd) is not int or
+            config_fd != 4 or type(destination_fd) is not int or destination_fd < 3 or
+            destination_fd in (4, 9)):
+        raise DestinationRefused("stopped_found_config_fd_scope")
+    _assert_inherited_destination_fd(destination_fd, AUTO_LOCK, 0)
+    store, original, raw, rows, targets, attest = _read_native_found_wal_context(
+        operation_id, config_fd, running=False, stopped=True)
+    _validate_record(original)
+    observed = original["detail"]["base" if stage is None else "candidate"]
+    phase = {None: "found-files-written", "confirm": "found-config-saving",
+             "saved": "found-config-saved", "final": "found-config-saved"}[stage]
+    if (original["phase"] != phase or
+            original["stopped_predecessor"].get("found_launch_claimed") is not True or
+            config_witness != _config_observation_witness(original["detail"],
+                original["found"]["plan_sha256"], observed)):
+        raise DestinationRefused("stopped_found_config_phase_scope")
+    evidence = _attest_stopped_found_staged_locked(original, preimage=preimage,
+        config_fd=config_fd, config_digest=observed, destination_fd=destination_fd,
+        config_stage=stage)
+    kernel = {None: "staged", "confirm": "staged", "saved": "saved", "final": "final"}[stage]
+    if (type(evidence) is not _StoppedFoundStagedEvidence or evidence.authorization != "NONE" or
+            evidence.runtime.running is None or evidence.runtime.generation != operation_id or
+            evidence.runtime.root_sha256 != original["manifest"]["root_sha256"] or
+            evidence.runtime.observed_config_sha256 != observed or
+            evidence.runtime.kernel_state != "native-managed-kernel-" + kernel or
+            (stage is not None and _stopped_found_activation_digest(evidence) !=
+                original["stopped_predecessor"]["activated_sha256"]) or
+            store.read() != original or attest() is not True or
+            not _attest_found_after_locked(rows, targets, original, uid=0)):
+        raise DestinationRefused("stopped_found_config_observation_changed")
+    _assert_inherited_destination_fd(destination_fd, AUTO_LOCK, 0)
+    return store, original, evidence
+
+
+def _begin_stopped_found_config_locked(operation_id: str, config_witness: str, *,
+                                       preimage, config_fd: int, destination_fd: int,
+                                       expected_receipt) -> dict:
+    """Fsync the original intent before the sole native Config owner saves."""
+    def observe():
+        return _observe_stopped_found_config_locked(operation_id, config_witness,
+            preimage=preimage, config_fd=config_fd, destination_fd=destination_fd)
+
+    store, original, evidence = observe()
+    if evidence != expected_receipt:
+        raise DestinationRefused("stopped_found_config_activation_changed")
+    advanced = {**original, "phase": "found-config-saving", "stopped_predecessor": {
+        **original["stopped_predecessor"], "activated_sha256": _stopped_found_activation_digest(evidence)}}
+    bound = _StoppedFoundConfigWitness(store, original, evidence, lambda: observe()[1:], None)
+    return store._persist_found_checkpoint(original, advanced, bound)
+
+
+def _finish_stopped_found_config_locked(operation_id: str, config_witness: str, *,
+                                        preimage, config_fd: int, destination_fd: int,
+                                        confirm_in_flight: bool = False,
+                                        confirm_only: bool = False) -> dict:
+    """Original in-flight save readback or retry of durable saved cleanup.
+
+    Cold equality in the uncertain saving phase is not confirmation. The
+    caller is still the sole native Config owner; no Config write or replay.
+    """
+    from shared_apply_seal import WORK
+    from voice_ipfw_adapter import FreeBSDIPFWAdapter, shared_release_manifest
+    from voice_firewall_transaction import cleanup_committed
+
+    store, original, *_ = _read_native_found_wal_context(
+        operation_id, config_fd, running=False, stopped=True)
+    if (type(confirm_in_flight) is not bool or type(confirm_only) is not bool or
+            original["phase"] not in ("found-config-saving", "found-config-saved") or
+            (original["phase"] == "found-config-saving" and not confirm_in_flight) or
+            (confirm_only and (not confirm_in_flight or original["phase"] != "found-config-saving"))):
+        raise DestinationRefused("stopped_found_config_finish_scope")
+
+    def observe(stage):
+        return _observe_stopped_found_config_locked(operation_id, config_witness,
+            preimage=preimage, config_fd=config_fd, destination_fd=destination_fd, stage=stage)[1:]
+
+    current = original
+    if current["phase"] == "found-config-saving":
+        record, evidence = observe("confirm")
+        if record != current:
+            raise DestinationRefused("stopped_found_config_owner_changed")
+        os.fsync(config_fd)
+        bound = _StoppedFoundConfigWitness(store, record, evidence, lambda: observe("confirm"), "confirm")
+        current = store._persist_found_checkpoint(record, {**record, "phase": "found-config-saved"}, bound)
+        if confirm_only:
+            if observe("saved")[0] != current:
+                raise DestinationRefused("stopped_found_config_owner_changed")
+            return current
+    first = observe("saved")
+    if first[0] != current:
+        raise DestinationRefused("stopped_found_config_owner_changed")
+    desired = shared_release_manifest(WORK / operation_id / "release")
+    if (desired["rule_base"], desired["rule_max"]) != (19000, 19099):
+        raise DestinationRefused("stopped_found_config_kernel_scope")
+    # The physical STOPPED predecessor was empty, not its formerly enabled
+    # sealed rules. Never remove tables based on that historical manifest.
+    empty = {"rule_base": 19000, "rule_max": 19099, "rules": {}, "tables": {}}
+    if observe("saved") != first:
+        raise DestinationRefused("stopped_found_config_owner_changed")
+    cleanup_committed(FreeBSDIPFWAdapter(19000, 19099, allow_mutations=True), empty, desired)
+    final = observe("final")
+    if final[0] != current:
+        raise DestinationRefused("stopped_found_config_owner_changed")
+    result = {k: v for k, v in current.items() if k not in ("found", "stopped_predecessor")}
+    result["phase"] = "committed"
+    bound = _StoppedFoundConfigWitness(store, current, final[1], lambda: observe("final"), "final")
+    return store._persist_found_checkpoint(current, result, bound)
+
+
+def _begin_running_found_config_locked(operation_id: str, config_witness: str, *,
+                                       config_fd: int, destination_fd: int,
+                                       queue_fd: int | None = None, expected_receipt=None) -> dict:
+    """Record D20 before the original Config writer can attempt a save.
+
+    Caller must retain FD9, native Config and the same original P2 through
+    its save callback; release P2 before reacquiring Config. No Config write
+    or public admission here. A lost checkpoint reply is not a save permit.
+    """
+    from neutral_shared_apply_source_gate import _managed_handoff_digest
+    from shared_apply_operation import _validate_record
+
+    def observe():
+        return _attest_running_found_staged_locked(operation_id, config_witness,
+            config_fd=config_fd, destination_fd=destination_fd, queue_fd=queue_fd)
+
+    original, first = observe()
+    if expected_receipt is not None and first != expected_receipt:
+        raise DestinationRefused("running_found_config_staged_pin_changed")
+    store, current, raw, rows, targets, attest = _read_native_found_wal_context(
+        operation_id, config_fd, running=True)
+    if current != original or attest() is not True:
+        raise DestinationRefused("running_found_config_owner_changed")
+    advanced = {**original, "phase": "found-config-saving", "running_predecessor": {
+        **original["running_predecessor"], "activated_sha256": _managed_handoff_digest(first)}}
+    _validate_record(advanced)
+    return store._persist_found_checkpoint(original, advanced,
+        lambda record: record == original and observe() == (original, first))
+
+
+def _finish_running_found_config_locked(operation_id: str, config_witness: str, *,
+                                        config_fd: int, destination_fd: int,
+                                        queue_fd: int | None = None, confirm_in_flight: bool = False,
+                                        confirm_only: bool = False) -> dict:
+    """Confirm original saved (or equal no-save) image, then original cleanup.
+
+    The native Config owner must have independently observed the candidate
+    after relock, or proved equality without saving. Both file and runtime
+    obligations remain durable until cleanup and final readback agree.
+    Only the original in-flight PHP readback may confirm an uncertain
+    saving phase; cold candidate equality alone is NOT save evidence.
+    A saved phase can resume cleanup. No Config write or retry permit.
+    """
+    from shared_apply_operation import _validate_record
+    from shared_apply_seal import WORK
+    from voice_ipfw_adapter import FreeBSDIPFWAdapter, shared_release_manifest
+    from voice_firewall_transaction import cleanup_committed
+
+    store, original, raw, rows, targets, attest = _read_native_found_wal_context(
+        operation_id, config_fd, running=True)
+    _validate_record(original)
+    if (type(confirm_in_flight) is not bool or type(confirm_only) is not bool or
+            (confirm_only and (not confirm_in_flight or original["phase"] != "found-config-saving")) or
+            original["phase"] not in ("found-config-saving", "found-config-saved") or
+            (original["phase"] == "found-config-saving" and not confirm_in_flight)):
+        raise DestinationRefused("running_found_config_finish_scope")
+
+    def observe(stage):
+        return _attest_running_found_staged_locked(operation_id, config_witness,
+            config_fd=config_fd, destination_fd=destination_fd, queue_fd=queue_fd,
+            config_stage=stage)
+
+    current = original
+    if current["phase"] == "found-config-saving":
+        first = observe("confirm")
+        if first[0] != current:
+            raise DestinationRefused("running_found_config_owner_changed")
+        os.fsync(config_fd)
+        saved = {**current, "phase": "found-config-saved"}
+        _validate_record(saved)
+        current = store._persist_found_checkpoint(current, saved,
+            lambda record: record == first[0] and observe("confirm") == first)
+        if confirm_only:
+            if observe("saved")[0] != current:
+                raise DestinationRefused("running_found_config_owner_changed")
+            return current
+    first = observe("saved")
+    if first[0] != current:
+        raise DestinationRefused("running_found_config_owner_changed")
+    previous = shared_release_manifest(WORK / current["previous"]["id"] / "release")
+    desired = shared_release_manifest(WORK / operation_id / "release")
+    if any((m["rule_base"], m["rule_max"]) != (19000, 19099) for m in (previous, desired)):
+        raise DestinationRefused("running_found_config_kernel_scope")
+    if observe("saved") != first:
+        raise DestinationRefused("running_found_config_owner_changed")
+    cleanup_committed(FreeBSDIPFWAdapter(19000, 19099, allow_mutations=True), previous, desired)
+    final = observe("final")
+    if final[0] != current:
+        raise DestinationRefused("running_found_config_owner_changed")
+    result = {k: v for k, v in current.items() if k not in ("found", "running_predecessor")}
+    result["phase"] = "committed"
+    _validate_record(result)
+    return store._persist_found_checkpoint(current, result,
+        lambda record: record == final[0] and observe("final") == final)
+
+
+def _write_shared_found_files_locked(store, record, raw, rows, targets, attest, *,
+                                    before_save, bound_attest=None) -> dict:
+    """One existing CAS/WAL path, already under original Config then P2."""
+    if {"running_predecessor", "stopped_predecessor"} & record.keys() and before_save is not None:
+        raise DestinationRefused("running_found_config_checkpoint_required")
+    from auto_detect_effective_known import _verify_planned_preimages_locked
+    from auto_detect_owned_sources import OWNED_ROOT, read_owned
+    verified = _qualified_shared_found_batch(rows)
+    _verify_planned_preimages_locked(verified, targets, owned_root=OWNED_ROOT, owner_uid=0)
+
+    def exact_original_witness(phase: str, content: bytes) -> bool:
+        if content != raw or not attest():
+            return False
+        if phase == "found-files-writing":
+            _verify_planned_preimages_locked(
+                verified, targets, owned_root=OWNED_ROOT, owner_uid=0)
+        elif phase == "found-files-written":
+            owned = read_owned(OWNED_ROOT, owner_uid=0)
+            if (owned is None or any(owned[name].encode() != verified[name][1]
+                                      for name in ("youtube", "user"))):
+                return False
+        return True
+
+    bound_kwargs = {} if bound_attest is None else {"bound_attest": bound_attest}
+    result = _locked_shared_found_apply_journal(
+        rows, targets, store=store, detail=record["detail"],
+        plan_bytes=raw, uid=0, attest=exact_original_witness, **bound_kwargs)
+    if before_save is not None:
+        store.advance_found_config(
+            "found-config-saving", record["detail"], raw,
+            lambda phase, content: attest() and _attest_found_after_locked(
+                rows, targets, store.read(), uid=0), **bound_kwargs)
+        # Config::save() can release FD4. The callback must only wait for
+        # the PHP parent's acknowledgement; never try to re-lock Config.
+        before_save()
+    return result

@@ -293,6 +293,16 @@ def examine_shared(record: dict | None, *, work_root: Path = WORK,
     if record is None:
         return None
     phase = record["phase"]
+    if {"stop_force", "stop_cleanup"} & record.keys():
+        # An unfinished force/cleanup intent is not a terminal owner even when
+        # a later process observation happens to see zero children.
+        return {
+            "state": "interrupted",
+            "condition": ("original-stop-force-incomplete" if "stop_force" in record
+                          else "original-stop-cleanup-incomplete"),
+            "can_activate": False, "remedy": "verified-recovery-required",
+            "source": "native-common",
+        }
     if phase not in ("committed", "restored"):
         return {
             "state": "interrupted", "condition": "shared-apply-" + phase,
@@ -446,6 +456,18 @@ def main(args: list[str]) -> int:
         # Only the shared journal can identify the native owner. Invalid or
         # incomplete records fail closed before runtime/IPFW observation.
         shared = SharedApplyOperation().read()
+        if shared is not None and "managed_learning_terminal" in shared:
+            # Keep the actual runtime UNKNOWN until the original paired
+            # observation is qualified. Report only the existing refusal;
+            # do not change examine_shared or any lifecycle admission.
+            from shared_apply_operation import _managed_learning_terminal_pair
+            _managed_learning_terminal_pair(shared)
+            print(json.dumps({
+                "state": "inspection-error", "can_activate": False,
+                "condition": "managed-learning-owner-pair-required",
+                "remedy": "manual-inspection", "source": "native-common",
+            }, sort_keys=True))
+            return 3
         common = examine_shared(shared)
         if common is not None:
             print(json.dumps(common, sort_keys=True))

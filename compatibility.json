@@ -27,8 +27,8 @@
     "repository_url": "pkg+https://pkg.FreeBSD.org/${ABI}/latest",
     "abi": "FreeBSD:15:amd64",
     "version": "2.3.2",
-    "source_pkg_sha256": "e9a9d8c4626b566976ce332181cf13666aeaec3467e5add50a910095c0fb67d5",
-    "elf_sha256": "5b40bdeee4c9e3bdcb04e28cccf12feb7e16649f7edf2c72d5cc3e799931f3d0",
+    "source_pkg_sha256": "16cb8581a14086ff0a206bc7efef631ecb4eee20d9e1868bf042a1eaaf7984ca",
+    "elf_sha256": "ba8bdf1bb96d913ccc18e431a4dc563b1a91fb5fd8f11911d6c77070f3e954e7",
     "chrome_profile": "chrome152"
   }
 }

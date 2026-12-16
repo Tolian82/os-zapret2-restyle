@@ -404,6 +404,30 @@ expectFailure(fn()=>Snapshot::withLockedOriginalModel(
 check(!$c->held && $c->unlocks===1 && $c->writes===0,'unsafe checkpoint refusal');
 ++$count;
 
+// S14: the prepared predecessor uses a distinct unacknowledged receipt.
+$prepared = ['kind'=>'original-learning-prepared-preview',
+    'generation'=>str_repeat('a',32), 'tree_sha256'=>str_repeat('b',64),
+    'ack_authorized'=>false];
+foreach ([$prepared, array_replace($prepared,['kind'=>'original-learning-running-preview']),
+          array_replace($prepared,['ack_authorized'=>true]),
+          array_replace($prepared,['tree_sha256'=>'invalid'])] as $reply) {
+    $c = new TestConfig;
+    $callback = function(array $source) use($c,$reply):array {
+        check($c->held, 'prepared preview escaped original Config lock');
+        return $reply;
+    };
+    $call = fn()=>Snapshot::withLockedOriginalModel($c,fn()=>new TestModel(nativeModel()),
+        $callback, true, false, 'prepared');
+    if ($reply === $prepared) {
+        check($call() === $prepared, 'prepared preview must retain exact read-only receipt');
+    } else {
+        expectFailure($call, 'prepared preview must refuse a foreign receipt');
+    }
+    check(!$c->held && $c->locks===1 && $c->unlocks===1 && $c->writes===0,
+        'prepared preview must not save Config');
+    ++$count;
+}
+
 // If the original source fields drift while the callback runs, the original
 // Config generation must no longer be reported as successfully committed.
 $c=new TestConfig;

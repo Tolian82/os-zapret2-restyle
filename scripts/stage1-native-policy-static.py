@@ -79,6 +79,10 @@ def classify_path(path):
         return "production"
     if path.startswith(("src/", "pkg/")):
         return "production"
+    # Frozen historical archive catalogue witness, not a production policy
+    # consumer. Its explicit ABI identifies the archived repository only.
+    if path == "scripts/g07-archive-preflight.py":
+        return "fixture"
     if path.startswith("scripts/"):
         name = p.name
         if (name.startswith("test-") or

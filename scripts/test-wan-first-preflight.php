@@ -42,11 +42,13 @@ try {
 // Internal inherited-FD9 Lab start must not skip the same prerequisite.
 $serviceSource = file_get_contents(__DIR__ .
     '/../src/opnsense/scripts/OPNsense/Zapret/zapret_service.sh');
-$labStart = strpos($serviceSource, "        strategy-lab-start)\n");
+$labStart = strpos($serviceSource, "        strategy-lab-start|upstream-service-start)\n");
 wanAssert($labStart !== false, 'internal Laboratory start entry is missing');
-$labTail = substr($serviceSource, $labStart, 420);
-$labGate = strpos($labTail, 'wan_first_service require');
-$labOwner = strpos($labTail, 'if shared_apply_has_record_service; then');
+$labEnd = strpos($serviceSource, "\n            ;;", $labStart);
+wanAssert($labEnd !== false, 'internal Laboratory start branch is incomplete');
+$labTail = substr($serviceSource, $labStart, $labEnd - $labStart);
+$labGate = strpos($labTail, 'wan_first_service require || return $?');
+$labOwner = strpos($labTail, '$(ordinary_service_owner_service terminal)');
 wanAssert($labGate !== false && $labOwner !== false && $labGate < $labOwner,
     'inherited-FD9 Laboratory start can bypass WAN-first before runtime');
 $earlyVoice = strpos($serviceSource, 'telegram-voice-enable) wan_first_service require');

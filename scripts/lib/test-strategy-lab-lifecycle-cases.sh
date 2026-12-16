@@ -132,6 +132,21 @@ cat > "${SERVICE_BACKEND}/shared_apply_operation.py" <<'MOCK'
 import os
 raise SystemExit(69 if os.environ.get("MOCK_VOICE_INTENT_PENDING") == "1" else 0)
 MOCK
+# Model only durable authorization in this isolated lifecycle fixture.
+# Retain the real service dispatcher and inherited FD9.
+cat > "${SERVICE_BACKEND}/strategy_lab_durable.py" <<'MOCK'
+import os
+import sys
+if sys.argv[1:] != ["authorize", "automated", "job.ServiceLock", "stop"]:
+    raise SystemExit(69)
+try:
+    os.fstat(9)
+except OSError:
+    raise SystemExit(69)
+with open(os.environ["MOCK_CALLS_FILE"], "a") as log:
+    log.write("authorize-stop\n")
+raise SystemExit(69 if os.environ.get("MOCK_LAB_AUTH_REFUSED") == "1" else 0)
+MOCK
 cat > "${SERVICE_BACKEND}/orchestrator.sh" <<'MOCK'
 orchestrator_native_status()
 {
@@ -152,8 +167,12 @@ orchestrator_runtime_failure() { return 0; }
 MOCK
 cat > "${SERVICE_WORKER}" <<'MOCK'
 #!/bin/sh
-[ "${STRATEGY_LAB_LIFECYCLE_OWNER:-0}" = 1 ] || exit 91
+[ "${STRATEGY_LAB_LIFECYCLE_OWNER:-0}:${STRATEGY_LAB_DURABLE_OWNER:-0}" = 1:1 ] || exit 91
 ( : >&9 ) 2>/dev/null || exit 92
+[ "$#" -eq 1 ] || exit 91
+JOB_ID="$1"
+STRATEGY_LAB_DURABLE_KIND=automated
+export JOB_ID STRATEGY_LAB_DURABLE_KIND
 "${STRATEGY_LAB_SERVICE_SCRIPT}" strategy-lab-status || exit 93
 "${STRATEGY_LAB_SERVICE_SCRIPT}" strategy-lab-stop || exit 94
 exit 0
@@ -209,6 +228,24 @@ set -e
 [ ! -s "${CALLS_FILE}" ] ||
     fail "inherited Strategy Lab stop caused forbidden runtime cleanup"
 
+# A refused durable authorization must not reach the physical actuator.
+set +e
+MOCK_LAB_AUTH_REFUSED=1 \
+SCRIPT_DIR="${SERVICE_ROOT}" \
+BACKEND_DIR="${SERVICE_BACKEND}" \
+LOCKF_BIN="${MOCK_BIN}/lockf" \
+LIFECYCLE_LOCK_FILE="${SERVICE_LOCK}" \
+STRATEGY_LAB_WORKER="${SERVICE_WORKER}" \
+MOCK_STATE_FILE="${STATE_FILE}" \
+MOCK_CALLS_FILE="${CALLS_FILE}" \
+    "${SERVICE_SOURCE}" strategy-lab job.ServiceLock
+blocked_lab_status=$?
+set -e
+[ "${blocked_lab_status}" -eq 94 ] || fail "worker did not refuse durable authorization failure"
+[ "$(cat "${STATE_FILE}")" = RUNNING ] || fail "refused durable authorization stopped service"
+[ "$(cat "${CALLS_FILE}")" = authorize-stop ] || fail "refused authorization entered physical Stop"
+: > "${CALLS_FILE}"
+
 SCRIPT_DIR="${SERVICE_ROOT}" \
 BACKEND_DIR="${SERVICE_BACKEND}" \
 LOCKF_BIN="${MOCK_BIN}/lockf" \
@@ -218,7 +255,8 @@ MOCK_STATE_FILE="${STATE_FILE}" \
 MOCK_CALLS_FILE="${CALLS_FILE}" \
     "${SERVICE_SOURCE}" strategy-lab job.ServiceLock
 [ "$(cat "${STATE_FILE}")" = STOPPED ] || fail "service-owned transaction did not run under inherited lock"
-grep -Fqx service-stop "${CALLS_FILE}" || fail "internal stop action was not dispatched"
+[ "$(cat "${CALLS_FILE}")" = "authorize-stop
+service-stop" ] || fail "internal Stop did not follow one durable authorization"
 set +e
 SCRIPT_DIR="${SERVICE_ROOT}" BACKEND_DIR="${SERVICE_BACKEND}" \
 LOCKF_BIN="${MOCK_BIN}/lockf" LIFECYCLE_LOCK_FILE="${SERVICE_LOCK}" \

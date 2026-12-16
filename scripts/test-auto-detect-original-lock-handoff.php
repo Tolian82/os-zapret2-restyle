@@ -48,9 +48,11 @@ final class OriginalTestModel
     }
 }
 
-if (count($argv) !== 4 || $argv[1] !== 'commit-with-fds' ||
+$preview = count($argv) === 4 && $argv[1] === 'observe-running-learning-with-fds' &&
+    PHP_OS_FAMILY !== 'BSD' && getenv('P2K8G_USE_NATIVE_CONFIG') !== '1';
+if (count($argv) !== 4 || (!$preview && $argv[1] !== 'commit-with-fds') ||
     preg_match('/^[0-9]+$/D', $argv[2]) !== 1 ||
-    preg_match('/^[0-9a-f]{32}-[0-9a-f]{32}\.txt$/D', $argv[3]) !== 1) {
+    preg_match($preview ? '/^[0-9a-f]{32}$/D' : '/^[0-9a-f]{32}-[0-9a-f]{32}\.txt$/D', $argv[3]) !== 1) {
     exit(64);
 }
 $nativeStep = 'preflight';
@@ -102,6 +104,9 @@ try {
     $child = [getenv('P2K8F_PYTHON'), getenv('P2K8F_TEST_SCRIPT'),
               '--child-probe', getenv('P2K8F_QUEUE_ROOT'),
               getenv('P2K8F_CONFIG_PATH')];
+    if ($preview) {
+        $child[] = $argv[3];
+    }
     if ($nativeConfig) {
         $nativeStep = 'test-only-runtime-environment';
         $queueRoot = (string)getenv('P2K8F_QUEUE_ROOT');
@@ -142,7 +147,7 @@ try {
         $config, $factory,
         (int)$argv[2],
         getenv('P2K8F_QUEUE_PATH'), getenv('P2K8F_CONFIG_PATH'),
-        $child
+        $child, false, $preview, false, $preview ? 'detached' : ''
     );
     echo json_encode($done, JSON_THROW_ON_ERROR), "\n";
     exit(0);

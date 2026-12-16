@@ -16,6 +16,7 @@ require_once __DIR__ . '/apply_settings.php';
 require_once __DIR__ . '/shared_apply_lock.php';
 
 use OPNsense\Zapret\Api\SettingsApply;
+use OPNsense\Zapret\Api\SharedApplyEnvelope;
 use OPNsense\Zapret\Api\VoiceSettingsSnapshot;
 
 final class WanOnlyConfig
@@ -38,7 +39,7 @@ final class WanOnlyConfig
             throw new \InvalidArgumentException('Invalid logical WAN interface');
         }
         $plan = SettingsApply::prepareStrategies(
-            $current, $request['fields'], $request['sync']['telegramips_baseline']
+            $current, $request['fields'], SharedApplyEnvelope::strategiesBaseline($request['sync'], $current)
         );
         $changed = $plan['changed_fields'];
         if ($changed !== [] && $changed !== ['general.waninterface']) {

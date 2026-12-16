@@ -26,30 +26,88 @@ supervisor_is_running()
 
 supervisor_stop_one()
 {
-    _supervisor_stop_file="$1"
-    _supervisor_stop_pid=$(supervisor_pidfile_read "${_supervisor_stop_file}") || {
-        rm -f "${_supervisor_stop_file}"
-        return 0
-    }
+    # Monitor timeout remains a normal refusal; never an engine force permit.
+    common_graceful_stop_pidfile "$1" "${SUPERVISOR_LOOP:-}" 5 "${2:-}" || return 1
+}
 
-    if ! common_process_matches "${_supervisor_stop_pid}" "${SUPERVISOR_LOOP:-}"; then
-        rm -f "${_supervisor_stop_file}"
-        return 0
-    fi
-
-    kill "${_supervisor_stop_pid}" 2>/dev/null || true
-    sleep 1
-    if common_process_matches "${_supervisor_stop_pid}" "${SUPERVISOR_LOOP:-}"; then
-        kill -KILL "${_supervisor_stop_pid}" 2>/dev/null || true
-    fi
-    rm -f "${_supervisor_stop_file}"
+# daemon(8) changes its process title; use the kernel executable, not a
+# substring of its displayed command. Never send a signal to this parent.
+supervisor_daemon_executable()
+{
+    _ss_binary=$(/usr/bin/procstat -b "$1" 2>/dev/null) || return 1
+    printf '%s\n' "$_ss_binary" | /usr/bin/awk -v pid="$1" '
+        $1 == pid && NF == 4 && $4 == "/usr/sbin/daemon" { matches++ }
+        END { exit !(matches == 1) }'
 }
 
 supervisor_stop()
-{
-    supervisor_stop_one "$1"
-    supervisor_stop_one "$2"
-}
+(
+    [ "$#" -eq 2 ] || return 1
+    _ss_parent_file="$1"; _ss_monitor_file="$2"
+    [ "$_ss_parent_file" != "$_ss_monitor_file" ] || return 1
+    _ss_ps="${COMMON_PS_BIN:-/bin/ps}"
+    _ss_parent=; _ss_monitor=
+    for _ss_file in "$_ss_parent_file" "$_ss_monitor_file"; do
+        [ ! -L "$_ss_file" ] || return 1
+        if [ -e "$_ss_file" ]; then
+            [ -f "$_ss_file" ] || return 1
+            _ss_pid=$(common_pidfile_read "$_ss_file") || return 1
+            if [ "$_ss_file" = "$_ss_parent_file" ]; then
+                _ss_parent="$_ss_pid"
+            else
+                _ss_monitor="$_ss_pid"
+            fi
+        fi
+    done
+    _ss_parent_live=0; _ss_monitor_live=0
+    if [ -n "$_ss_parent" ] && kill -0 "$_ss_parent" 2>/dev/null; then _ss_parent_live=1; fi
+    if [ -n "$_ss_monitor" ] && kill -0 "$_ss_monitor" 2>/dev/null; then _ss_monitor_live=1; fi
+    if [ "$_ss_parent_live:$_ss_monitor_live" = 1:1 ]; then
+        [ "$_ss_parent" != "$_ss_monitor" ] || return 1
+        _ss_uid=$(/usr/bin/id -u) || return 1
+        _ss_pair=$(LC_ALL=C "$_ss_ps" -p "$_ss_monitor" -o ppid= -o uid= 2>/dev/null) || return 1
+        printf '%s\n' "$_ss_pair" | /usr/bin/awk -v parent="$_ss_parent" -v uid="$_ss_uid" '
+            NF == 2 && $1 == parent && $2 == uid { matches++ }
+            END { exit !(matches == 1 && NR == 1) }' || {
+                common_error "supervisor parent relationship unverified"; return 1;
+            }
+        _ss_parent_uid=$(LC_ALL=C "$_ss_ps" -p "$_ss_parent" -o uid= 2>/dev/null | tr -d '[:space:]')
+        [ "$_ss_parent_uid" = "$_ss_uid" ] && supervisor_daemon_executable "$_ss_parent" || {
+            common_error "supervisor parent executable unverified"; return 1;
+        }
+    elif [ "$_ss_parent_live:$_ss_monitor_live" != 0:0 ]; then
+        common_error "supervisor parent/monitor ownership incomplete"; return 1
+    fi
+    # Only the pinned monitor receives TERM. Without restart options the
+    # genuine daemon parent reaps its child and exits on its own.
+    [ "$_ss_parent" = "$(common_pidfile_read "$_ss_parent_file" 2>/dev/null)" ] || return 1
+    if [ -n "$_ss_monitor" ]; then
+        supervisor_stop_one "$_ss_monitor_file" "$_ss_monitor" || {
+            common_error "supervisor monitor graceful Stop unconfirmed"; return 1;
+        }
+    else
+        [ ! -e "$_ss_monitor_file" ] && [ ! -L "$_ss_monitor_file" ] || return 1
+    fi
+    _ss_wait=0
+    while [ -n "$_ss_parent" ] && kill -0 "$_ss_parent" 2>/dev/null; do
+        if [ "$_ss_wait" -ge 5 ]; then
+            common_error "supervisor parent exit unconfirmed"; return 1
+        fi
+        sleep 1
+        _ss_wait=$((_ss_wait + 1))
+    done
+    # Never unlink a different PID file or adopt a respawned monitor.
+    if [ -n "$_ss_monitor" ] && kill -0 "$_ss_monitor" 2>/dev/null; then return 1; fi
+    [ ! -e "$_ss_monitor_file" ] && [ ! -L "$_ss_monitor_file" ] || return 1
+    [ ! -L "$_ss_parent_file" ] || return 1
+    if [ -e "$_ss_parent_file" ]; then
+        [ -n "$_ss_parent" ] && [ -f "$_ss_parent_file" ] || return 1
+        [ "$(common_pidfile_read "$_ss_parent_file")" = "$_ss_parent" ] || return 1
+        if kill -0 "$_ss_parent" 2>/dev/null; then return 1; fi
+        rm -f "$_ss_parent_file" || return 1
+    fi
+    return 0
+)
 
 supervisor_start()
 {
@@ -87,7 +145,7 @@ supervisor_start()
 
     supervisor_stop \
         "${_supervisor_daemon_pidfile}" \
-        "${_supervisor_monitor_pidfile}"
+        "${_supervisor_monitor_pidfile}" || return 1
 
     mkdir -p "$(dirname "${_supervisor_log}")" || return 1
 

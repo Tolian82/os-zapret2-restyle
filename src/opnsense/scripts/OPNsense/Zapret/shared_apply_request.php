@@ -14,6 +14,7 @@ namespace OPNsense\Zapret\Native;
 require_once __DIR__ . '/../../../mvc/app/controllers/OPNsense/Zapret/Api/SettingsApply.php';
 require_once __DIR__ . '/../../../mvc/app/controllers/OPNsense/Zapret/Api/WanRequirement.php';
 require_once __DIR__ . '/../../../mvc/app/controllers/OPNsense/Zapret/Api/SharedApplyEnvelope.php';
+require_once __DIR__ . '/../../../mvc/app/controllers/OPNsense/Zapret/Api/SharedApplyListUpload.php';
 require_once __DIR__ . '/shared_apply_lock.php';
 require_once __DIR__ . '/shared_apply_found_intent.php';
 require_once __DIR__ . '/shared_apply_found_stage.php';
@@ -21,6 +22,7 @@ require_once __DIR__ . '/shared_apply_found_stage.php';
 use OPNsense\Zapret\Api\SettingsApply;
 use OPNsense\Zapret\Api\WanRequirement;
 use OPNsense\Zapret\Api\SharedApplyEnvelope;
+use OPNsense\Zapret\Api\SharedApplyListUpload;
 use OPNsense\Zapret\Api\VoiceSettingsSnapshot;
 
 final class SharedApplyRequest
@@ -29,7 +31,7 @@ final class SharedApplyRequest
     private const MAX_REQUEST = 65536;
     private const MAX_XML = 16777216;
 
-    public static function decode(string $encoded): array
+    public static function decode(string $encoded, bool $preview = false): array
     {
         if ($encoded === '' || strlen($encoded) > self::MAX_REQUEST ||
             !preg_match('/^[A-Za-z0-9_-]+$/D', $encoded)) {
@@ -47,18 +49,11 @@ final class SharedApplyRequest
             throw new \InvalidArgumentException('Invalid shared Apply request content');
         }
         if ($data['page'] === 'voice') {
-            if (array_keys($data['sync']) !== ['snapshot']) {
+            if ($preview || array_keys($data['sync']) !== ['snapshot']) {
                 throw new \InvalidArgumentException('Voice snapshot required');
             }
         } else {
-            $keys = array_keys($data['sync']);
-            if (!in_array($keys, [
-                ['telegramips_baseline'],
-                ['telegramips_baseline', 'found_upload'],
-            ], true) ||
-                !is_string($data['sync']['telegramips_baseline'] ?? null)) {
-                throw new \InvalidArgumentException('Strategies baseline required');
-            }
+            SharedApplyEnvelope::validateStrategiesSync($data['sync'], $preview, true);
             if (array_key_exists('found_upload', $data['sync'])) {
                 if (!is_array($data['sync']['found_upload'])) {
                     throw new \InvalidArgumentException('Invalid found upload');
@@ -79,17 +74,18 @@ final class SharedApplyRequest
             throw new \InvalidArgumentException('Select a WAN interface');
         }
         $phase = 'candidate-plan';
-        if ($request['page'] === 'strategies') {
-            $request['fields'] = SharedApplyEnvelope::expandStrategies(
-                $request['fields'], $current
-            );
-        }
+        // Both pages use the same registered-list SHA splice format. The
+        // Voice validator still receives all five exact text lists, and the
+        // original full-model snapshot is checked before candidate creation.
+        $request['fields'] = SharedApplyListUpload::expand(
+            $request['fields'], $current, $request['page']
+        );
         $plan = $request['page'] === 'voice'
             ? SettingsApply::prepareVoice(
                 $current, $request['fields'], $request['sync']['snapshot']
             )
             : SettingsApply::prepareStrategies(
-                $current, $request['fields'], $request['sync']['telegramips_baseline']
+                $current, $request['fields'], SharedApplyEnvelope::strategiesBaseline($request['sync'], $current)
             );
         if (($plan['result'] ?? null) !== 'prepared') {
             $phase = 'candidate-validation';
@@ -129,6 +125,19 @@ final class SharedApplyRequest
      * A staged candidate is inert until the common Apply actually builds
      * and activates its release under the original FD9.
      */
+    public static function requireFirstRetryPlan(array $request, array $current, array $plan): void
+    {
+        if (($request['page'] ?? null) !== 'strategies' ||
+            array_key_exists('found_upload', $request['sync'] ?? []) ||
+            ($current['general']['enabled'] ?? null) !== '0' ||
+            ($plan['candidate']['general']['enabled'] ?? null) !== '1' ||
+            \OPNsense\Zapret\Api\VoiceModelValues::text($plan['candidate']['hostlist']['mode'] ?? '') !== 'auto' ||
+            !in_array('general.enabled', $plan['changed_fields'] ?? [], true) ||
+            array_key_exists('found_intent', $plan) || array_key_exists('found_batch', $plan)) {
+            throw new \InvalidArgumentException('Unqualified first Auto retry');
+        }
+    }
+
     public static function prepareSavedUnchanged(
         array $current, string $activeXml, ?string &$phase = null
     ): array {
@@ -291,7 +300,7 @@ final class SharedApplyRequest
 
     public static function main(array $argv): int
     {
-        if (!in_array($argv[1] ?? '', ['stage', 'telegram-envelope', 'telegram-saved', 'saved-unchanged'], true) ||
+        if (!in_array($argv[1] ?? '', ['stage', 'stage-first-retry', 'telegram-envelope', 'telegram-saved', 'saved-unchanged'], true) ||
             (in_array($argv[1] ?? '', ['telegram-saved', 'saved-unchanged'], true)
                 ? count($argv) !== 2 : count($argv) !== 3)) {
             fwrite(STDERR, "usage: shared_apply_request.php stage ENCODED_REQUEST | telegram-envelope enable|disable | telegram-saved | saved-unchanged\n");
@@ -333,7 +342,15 @@ final class SharedApplyRequest
                     if (!is_string($activeXml)) {
                         throw new \RuntimeException('Could not read locked native Config');
                     }
+                    if ($argv[1] === 'stage-first-retry' && array_key_exists('found_upload', $request['sync'])) {
+                        $phase = 'candidate-validation';
+                        throw new \InvalidArgumentException('Found upload is not a first retry');
+                    }
                     $prepared = self::prepare($request, $current, $activeXml, $phase);
+                    if ($argv[1] === 'stage-first-retry') {
+                        $phase = 'candidate-validation';
+                        self::requireFirstRetryPlan($request, $current, $prepared['plan']);
+                    }
                     // Read-only three-way preview under this SAME Config lock
                     // and the original inherited FD9 + protected P2 lock.
                     // A preview alone cannot save a source or authorize Apply.
@@ -352,7 +369,7 @@ final class SharedApplyRequest
             echo $response . "\n";
             return 0;
         } catch (\Throwable $error) {
-            if ($argv[1] === 'stage') {
+            if (in_array($argv[1], ['stage', 'stage-first-retry'], true)) {
                 // Stage prepares only an inert detached candidate. No Config save,
                 // IPFW or process switch is possible here. Return a bounded
                 // negative receipt rather than an indistinguishable configd 69.

@@ -237,7 +237,7 @@ service_state()
     _status_mode=status
     if [ "${UPSTREAM_RECOVERY_LIFECYCLE_OWNER:-0}" = 1 ] ||
        [ "${UPSTREAM_RUNTIME_LIFECYCLE_OWNER:-0}" = 1 ]; then
-        _status_mode=strategy-lab-status
+        _status_mode=upstream-service-status
     fi
     if "${SERVICE_SCRIPT}" "${_status_mode}" >/dev/null 2>&1; then
         return 0
@@ -552,7 +552,7 @@ recover_mutating_stopped()
     fi
     restore_original_release_marker || return 70
     if [ "${SERVICE_WAS_RUNNING}" -eq 1 ]; then
-        "${SERVICE_SCRIPT}" strategy-lab-start >/dev/null 2>&1 || {
+        "${SERVICE_SCRIPT}" upstream-service-start >/dev/null 2>&1 || {
             echo "ERROR: RESTORE_FAILED: native service refused Start" >&2
             return 70
         }
@@ -702,7 +702,7 @@ restore_previous_checkout()
 stop_for_upstream_mutation()
 {
     if service_state; then
-        "${SERVICE_SCRIPT}" strategy-lab-stop >/dev/null 2>&1 || return 1
+        "${SERVICE_SCRIPT}" upstream-service-stop >/dev/null 2>&1 || return 1
     else
         _stop_state=$?
         [ "${_stop_state}" -eq 1 ] || return 1
@@ -726,14 +726,14 @@ restore_previous_service_state()
     case "${_current_state}" in
         0)
             # Under original FD9; recursive external stop would deadlock.
-            "${SERVICE_SCRIPT}" strategy-lab-stop >/dev/null 2>&1 || return 1
+            "${SERVICE_SCRIPT}" upstream-service-stop >/dev/null 2>&1 || return 1
             ;;
         1) ;;
         *) return 1 ;; # Foreign/incomplete owner is NEVER forcibly stopped.
     esac
 
     if [ "${SERVICE_WAS_RUNNING}" -eq 1 ]; then
-        "${SERVICE_SCRIPT}" strategy-lab-start >/dev/null 2>&1 || return 1
+        "${SERVICE_SCRIPT}" upstream-service-start >/dev/null 2>&1 || return 1
         service_state || return 1
     else
         if service_state; then

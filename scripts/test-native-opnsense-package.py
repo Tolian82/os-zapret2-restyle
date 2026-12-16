@@ -92,7 +92,7 @@ class NativeBuilderTests(unittest.TestCase):
         vars = {"PLUGIN_PKGNAME":mod.NAME, "PLUGIN_PKGVERSION":mod.VERSION + "_" + mod.REVISION,
                 "PLUGIN_ABI":"26.7", "PLUGIN_HASH":"f"*40,
                 "PLUGIN_WWW":mod.PROJECT_URL, "PLUGIN_PYTHON":"313",
-                "PLUGIN_DEPENDS":"python313 gmake pkgconf luajit git jq ca_root_nss",
+                "PLUGIN_DEPENDS":"python313 pkgconf luajit git jq ca_root_nss",
                 "PLUGIN_DEVEL":""}
         installed = {n:{} for n in vars["PLUGIN_DEPENDS"].split()}
         with patch.object(mod.private.old, "mkvar",
@@ -106,7 +106,7 @@ class NativeBuilderTests(unittest.TestCase):
         vars = {"PLUGIN_PKGNAME":mod.NAME, "PLUGIN_PKGVERSION":mod.VERSION + "_" + mod.REVISION,
                 "PLUGIN_ABI":"26.7", "PLUGIN_HASH":"f"*40,
                 "PLUGIN_WWW":mod.PROJECT_URL, "PLUGIN_PYTHON":"313",
-                "PLUGIN_DEPENDS":"python313 gmake", "PLUGIN_DEVEL":""}
+                "PLUGIN_DEPENDS":"python313 bogus", "PLUGIN_DEVEL":""}
         with patch.object(mod.private.old, "mkvar",
                           side_effect=lambda p,s,k:vars[k]):
             with self.assertRaisesRegex(mod.Refusal,"VARS_OR_REAL_DEPS_MISMATCH"):
@@ -237,7 +237,7 @@ class NativeBuilderTests(unittest.TestCase):
         make = (HERE.parent / "Makefile").read_text()
         self.assertIn("python" + chr(36) + "{PLUGIN_PYTHON}", make)
         self.assertNotIn("PLUGIN_DEPENDS=     python313", make)
-        self.assertEqual(len(mod.EXPECTED_ROLES), 8)
+        self.assertEqual(len(mod.EXPECTED_ROLES), 7)
         self.assertIn('py' + chr(36) + '{PLUGIN_PYTHON}-idna', make)
 
     def test_idna_catalog_provider_uses_observed_python(self):

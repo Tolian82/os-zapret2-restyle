@@ -548,8 +548,8 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-  journey:
-    name: Fast affected user-path contracts (not installed Apply)
+  journey-core:
+    name: Fast user-path core (source)
     if: ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && needs.changes.outputs.docs_only != 'true') }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -559,6 +559,8 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: "3.13"
+      - name: Prepare real source test dependencies
+        run: python3.13 -m pip install --disable-pip-version-check 'Jinja2==3.1.6' idna
       - name: S05o original Start non-POST preflight refusal and S05n backend transport failures
         run: |
           php -l src/opnsense/mvc/app/controllers/OPNsense/Zapret/Api/ServiceController.php
@@ -588,6 +590,9 @@ jobs:
         run: |
           set -euo pipefail
           PYTHONDONTWRITEBYTECODE=1 python3.13 scripts/test-tz6v5-s10c2b-original-shared-source-gate.py
+          PYTHONDONTWRITEBYTECODE=1 python3.13 scripts/test-s10-first-restored-archive.py
+          PYTHONDONTWRITEBYTECODE=1 python3.13 scripts/test-managed-inode-barrier.py
+          PYTHONDONTWRITEBYTECODE=1 python3.13 scripts/test-s10-first-enabled-trace.py
       - name: S08d pure structural fingerprint and detached semantic action refusal
         run: |
           set -euo pipefail
@@ -670,11 +675,44 @@ jobs:
           python3.13 -m py_compile src/opnsense/scripts/OPNsense/Zapret/backend/auto_detect_origin_map.py scripts/test-auto-detect-origin-producer.py docs/verification/p0_profile_attribution.py
           sh -n src/opnsense/scripts/OPNsense/Zapret/backend/orchestrator.sh
           python3.13 scripts/test-auto-detect-origin-producer.py
+
+  journey-p2e:
+    name: P2e original build shard (${{ matrix.shard }})
+    if: ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && needs.changes.outputs.docs_only != 'true') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    needs: changes
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        shard: ['0/3', '1/3', '2/3']
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - name: Prepare real source test dependencies
+        run: python3.13 -m pip install --disable-pip-version-check 'Jinja2==3.1.6' idna
       - name: Test P2e actual original shared release builder and sealed source provenance
         run: |
           set -euo pipefail
           python3.13 -m py_compile scripts/test-p2e-original-shared-build.py
-          PYTHONDONTWRITEBYTECODE=1 python3.13 scripts/test-p2e-original-shared-build.py
+          PYTHONDONTWRITEBYTECODE=1 python3.13 scripts/test-p2e-original-shared-build.py --ci-shard "${{ matrix.shard }}"
+
+  journey-producer:
+    name: Fast original producer and queue (source)
+    if: ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && needs.changes.outputs.docs_only != 'true') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    needs: changes
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - name: Prepare real source test dependencies
+        run: python3.13 -m pip install --disable-pip-version-check 'Jinja2==3.1.6' idna
       - name: Test P2g protected native producer layout and queue policy (portable)
         run: |
           set -euo pipefail
@@ -713,6 +751,20 @@ jobs:
           python3.13 -m py_compile src/opnsense/scripts/OPNsense/Zapret/backend/auto_detect_original_v2_source.py src/opnsense/scripts/OPNsense/Zapret/backend/auto_detect_original_v2_prepare.py scripts/test-auto-detect-original-v2-prepare.py scripts/test-auto-detect-storage-lifetime.py
           PYTHONDONTWRITEBYTECODE=1 python3.13 scripts/test-auto-detect-original-v2-prepare.py
           PYTHONDONTWRITEBYTECODE=1 python3.13 scripts/test-auto-detect-storage-lifetime.py
+
+  journey-owner:
+    name: Fast affected owner path (source)
+    if: ${{ (github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && needs.changes.outputs.docs_only != 'true')) && needs.changes.outputs.owner_flow == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    needs: changes
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - name: Prepare real source test dependencies
+        run: python3.13 -m pip install --disable-pip-version-check 'Jinja2==3.1.6' idna
       - name: Install canonical domain policy IDNA dependency
         if: ${{ needs.changes.outputs.owner_flow == 'true' }}
         run: python3.13 -m pip install idna
@@ -766,6 +818,31 @@ jobs:
           python3.13 scripts/test-tz6v2-native-autorestart-layout.py
           python3.13 scripts/test-voice-gui-contract.py
           sh scripts/test-diagnostics-guidance-localization.sh
+
+  journey:
+    name: Fast affected user-path contracts (not installed Apply)
+    if: ${{ always() && needs.changes.result == 'success' && (github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && needs.changes.outputs.docs_only != 'true')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    needs: [changes, journey-core, journey-p2e, journey-producer, journey-owner]
+    steps:
+      - name: Require all admitted independent source lanes
+        shell: bash
+        env:
+          CORE: ${{ needs.journey-core.result }}
+          P2E: ${{ needs.journey-p2e.result }}
+          PRODUCER: ${{ needs.journey-producer.result }}
+          OWNER_SCOPE: ${{ needs.changes.outputs.owner_flow }}
+          OWNER: ${{ needs.journey-owner.result }}
+        run: |
+          set -eu
+          test "$CORE" = success
+          test "$P2E" = success
+          test "$PRODUCER" = success
+          case "$OWNER_SCOPE:$OWNER" in
+            true:success|false:skipped) ;;
+            *) exit 1 ;;
+          esac
 
   validate-docs:
     name: Validate documentation
@@ -980,6 +1057,8 @@ jobs:
         run: sh scripts/test-shared-apply-stop.sh
       - name: "Common committed native reboot: Config/runtime/IPFW startup"
         run: sh scripts/test-shared-apply-boot.sh
+      - name: Original retired-N cleanup continuation before ordinary Start
+        run: sh scripts/test-retired-n-recovery-source.sh
       - name: Shared runtime candidate bundle content seal and crash refusal
         run: python3.13 scripts/test-shared-apply-seal.py
       - name: Single native Voice and Strategies Apply through existing configd action
@@ -1030,7 +1109,8 @@ jobs:
           echo "ZAPRET_PYTHON_POLICY=$GITHUB_WORKSPACE/compatibility.json" >> "$GITHUB_ENV"
       - name: Parse production-rendered Zapret shell before costly validation
         run: |
-          python3.13 -m pip install --disable-pip-version-check 'Jinja2==3.1.6'
+          # Same interpreter and IDNA2008 dependency as the fast Found gate.
+          python3.13 -m pip install --disable-pip-version-check 'Jinja2==3.1.6' idna
           python3.13 -m py_compile scripts/test-native-template-heredoc.py
           python3.13 scripts/test-native-template-heredoc.py
 
@@ -1805,6 +1885,19 @@ jobs:
           fi
 
           echo "version=${FULL_VERSION}" >> "${GITHUB_OUTPUT}"
+          if jq -e '.private_curl_impersonate.selection == "pinned"' compatibility.json >/dev/null; then
+            echo "curl_cache_pinned=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "curl_cache_pinned=false" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - name: Restore exact signed curl archive cache
+        if: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && steps.version.outputs.curl_cache_pinned == 'true' }}
+        id: curl-cache
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25
+        with:
+          path: .ci-private-curl-cache
+          key: signed-private-curl-v2-${{ hashFiles('compatibility.json') }}
 
       - name: Build package inside qualified OPNsense 26.7 VM
         uses: vmactions/opnsense-vm@abaa977e3dbc77a0d1eeed4d82c8d9914b018235
@@ -1819,7 +1912,8 @@ jobs:
             set -eu
             /usr/local/bin/python3 scripts/stage0-opnsense-guest-readonly.py
             pkg update -f
-            pkg install -y git ca_root_nss jq gmake pkgconf luajit
+            pkg install -y git ca_root_nss jq pkgconf luajit
+            GITHUB_ACTIONS=true ZAPRET2_S14_BOOTSTRAP_PROBE=1 /usr/local/bin/python3 scripts/stage2-opnsense-s14-bootstrap-template.py --qualify-after-bootstrap
             test "$(opnsense-version -a)" = "26.7"
             STRATEGY_LAB_TEST_PYTHON=/usr/local/bin/python3 sh scripts/test-strategy-lab-python-foundation.sh
             STRATEGY_LAB_TEST_PYTHON=/usr/local/bin/python3 sh scripts/test-strategy-lab-python-state-persistence.sh
@@ -1840,6 +1934,7 @@ jobs:
             sh scripts/test-voice-atomic-rollback-preflight.sh
             /usr/local/bin/python3 scripts/test-ipset-policy.py
             /usr/local/bin/python3 scripts/test-voice-targets-integration.py
+            if [ '${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && steps.version.outputs.curl_cache_pinned == 'true' }}' = true ]; then export ZAPRET2_CURL_CI_CACHE=1; fi
             ZAPRET2_CURL_SIGNED_DISCOVERY=1 GITHUB_ACTIONS=true ZAPRET2_STAGE0_DISPOSABLE_OFFICIAL_MK=1 ZAPRET2_NATIVE_BUILD_CI=1 ZAPRET2_NATIVE_PROJECT_SHA="${{ github.event.pull_request.head.sha || github.sha }}" ZAPRET2_STAGE0_PROJECT_SHA="${{ github.event.pull_request.head.sha || github.sha }}" sh scripts/build-pkg.sh
 
       - name: Inspect native OPNsense 26.7 package
@@ -1917,13 +2012,54 @@ jobs:
           tar -xf dist/*.pkg -C "${extracted}"
           php scripts/test-voice-ui-route.php "${extracted}/usr/local/opnsense"
           tar -xOf dist/*.pkg +MANIFEST > "${manifest}"
-          jq -e --slurpfile built dist/native-build-evidence.json '.abi == "FreeBSD:15:amd64" and .arch == "freebsd:15:x86:64" and .deps == $built[0].real_native_pkg.actual_dependencies and ((.deps | keys) == ($built[0].evaluated_native_make.PLUGIN_DEPENDS | split(" ") | sort)) and (.deps | has("git") and has("jq") and has("gmake") and has("pkgconf") and has("luajit") and has("ca_root_nss")) and (.deps | has("php85-posix") | not)' "${manifest}" >/dev/null
+          jq -e --slurpfile built dist/native-build-evidence.json '.abi == "FreeBSD:15:amd64" and .arch == "freebsd:15:x86:64" and .deps == $built[0].real_native_pkg.actual_dependencies and ((.deps | keys) == ($built[0].evaluated_native_make.PLUGIN_DEPENDS | split(" ") | sort)) and (.deps | has("git") and has("jq") and (has("gmake") | not) and has("pkgconf") and has("luajit") and has("ca_root_nss")) and (.deps | has("php85-posix") | not)' "${manifest}" >/dev/null
           head -80 "${manifest}"
 
       - name: Verify real native package hook bodies and isolated lifecycle regressions
         run: |
           set -eu
           python3 scripts/test-native-package-hook-regression.py dist/*.pkg
+
+      - name: Verify qualified signed curl archive before PR cache save
+        if: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && steps.version.outputs.curl_cache_pinned == 'true' && steps.curl-cache.outputs.cache-hit != 'true' }}
+        env:
+          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -eu
+          python3 - <<'PY'
+          import hashlib, json, os, re
+          from pathlib import Path
+          lock = json.loads(Path("compatibility.json").read_text())["private_curl_impersonate"]
+          receipt = json.loads(Path("dist/native-build-evidence.json").read_text())
+          assert lock["selection"] == "pinned"
+          assert receipt["status"] == "PASS_OFFICIAL_NATIVE_BUILD_SOURCE_ONLY"
+          assert receipt["project_sha"] == os.environ["EXPECTED_HEAD"]
+          assert receipt["private_release_source_lock_verified"] is True
+          for actual, expected in (
+              ("private_signed_source_sha256", "source_pkg_sha256"),
+              ("private_elf_sha256", "elf_sha256"),
+              ("private_chrome_profile", "chrome_profile"),
+              ("private_source_version", "version"),
+              ("target_abi", "abi"),
+          ):
+              assert receipt[actual] == lock[expected]
+          cache = Path(".ci-private-curl-cache")
+          assert cache.is_dir() and not cache.is_symlink()
+          entries = list(cache.rglob("*"))
+          assert all(not e.is_symlink() and (e.is_dir() or e.is_file()) for e in entries)
+          files = [e for e in entries if e.is_file()]
+          assert len(files) == 1
+          archive = files[0]
+          assert re.fullmatch(r"([0-9A-Za-z_][0-9A-Za-z._,+~$-]*/)*curl-impersonate-[0-9A-Za-z._,+~$-]+\.pkg", archive.relative_to(cache).as_posix())
+          assert hashlib.sha256(archive.read_bytes()).hexdigest() == lock["source_pkg_sha256"]
+          print("SIGNED_PRIVATE_CURL_PR_CACHE=QUALIFIED")
+          PY
+      - name: Save qualified signed curl archive cache
+        if: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && steps.version.outputs.curl_cache_pinned == 'true' && steps.curl-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25
+        with:
+          path: .ci-private-curl-cache
+          key: ${{ steps.curl-cache.outputs.cache-primary-key }}
 
       - name: Upload package artifact
         uses: actions/upload-artifact@v7

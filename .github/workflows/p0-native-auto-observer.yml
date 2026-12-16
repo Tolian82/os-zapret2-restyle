@@ -83,7 +83,7 @@ jobs:
             import subprocess
             for command, seconds in (
                 (["pkg", "update", "-f"], 150),
-                (["pkg", "install", "-y", "git", "ca_root_nss", "gmake", "pkgconf", "luajit"], 180),
+                (["pkg", "install", "-y", "git", "ca_root_nss", "pkgconf", "luajit"], 180),
             ):
                 subprocess.run(command, timeout=seconds, check=True)
             PY

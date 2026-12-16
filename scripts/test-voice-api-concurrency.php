@@ -133,7 +133,15 @@ namespace OPNsense\Zapret {
         public static bool $validationThrows = false;
         private ?array $pending = null;
         public function getNodes(): array { return $this->pending ?? self::$nodes; }
-        public function setNodes(array $nodes): void { $this->pending = $nodes; }
+        public function setNodes(array $nodes): void {
+            // Native getNodes() exposes option dictionaries; the inverse
+            // whole-tree setter does not accept those read-side values.
+            if (is_array($nodes['general']['waninterface'] ?? null) ||
+                is_array($nodes['hostlist']['mode'] ?? null)) {
+                throw new \LogicException('Native whole-model option dictionaries refused');
+            }
+            $this->pending = $nodes;
+        }
         public function setNodeByReference(string $reference, $value): bool {
             if ($this->pending === null) $this->pending = self::$nodes;
             $node = &$this->pending;
@@ -173,13 +181,16 @@ namespace {
     class FakeRequest {
         public $fields;
         public $method;
-        public function __construct($method, $fields = null) {
+        public $manifest;
+        public function __construct($method, $fields = null, $manifest = null) {
             $this->method = $method;
             $this->fields = $fields;
+            $this->manifest = $manifest;
         }
         public function isGet(): bool { return $this->method === 'GET'; }
         public function isPost(): bool { return $this->method === 'POST'; }
-        public function getPost($name) { return $name === 'zapret' ? $this->fields : null; }
+        public function getPost($name) { return $name === 'zapret' ? $this->fields :
+            ($name === 'voice_form_manifest' ? $this->manifest : null); }
     }
     function equal($want, $actual, $message): void {
         if ($want !== $actual) {
@@ -210,6 +221,62 @@ namespace {
         $candidate['hostlist'][$service . 'ips'] =
             Zapret::$nodes['hostlist'][$service . 'ips'];
     }
+
+    // G06 installed large OFF draft: match native read-side option maps,
+    // the real controller and the actual Python IPSET normalization path.
+    $original = Zapret::$nodes;
+    Zapret::$nodes['general']['enabled'] = '0';
+    Zapret::$nodes['general']['waninterface'] = [
+        '' => ['selected' => 1, 'value' => 'None'],
+        'WAN' => ['selected' => 0, 'value' => 'WAN'],
+    ];
+    Zapret::$nodes['hostlist']['mode'] = [
+        'list' => ['selected' => 1, 'value' => 'List'],
+        'all' => ['selected' => 0, 'value' => 'All'],
+    ];
+    $beforeDraft = Zapret::$nodes;
+    $largeDraft = $candidate;
+    $largeDraft['voice']['telegram']['args'] = "--filter-udp=3478\n--filter-l7=stun\n--payload=stun";
+    $largeDraft['hostlist']['telegramips'] = '192.0.2.42/32';
+    $ipset = '';
+    for ($i = 0x1000; $i < 0x1000 + 3000; ++$i) {
+        $ipset .= sprintf("2001:db8:5a5a:%x:1234:5678:9abc:def0\n", $i);
+    }
+    $largeDraft['hostlist']['discordips'] = $ipset;
+    $manifest = json_encode(['schema_version'=>1, 'kind'=>'tz6v5-voice-form-manifest',
+        'action'=>'saveDraft', 'snapshot'=>VoiceSettingsSnapshot::digest($beforeDraft)]);
+    $draftApi = new VoiceController();
+    $draftApi->request = new FakeRequest('POST', $largeDraft, $manifest);
+    $result = $draftApi->saveDraftAction();
+    equal('saved', $result['result'], 'native option-map OFF large draft must save');
+    equal(false, $result['applied'], 'OFF draft never activates');
+    equal(1, Config::getInstance()->saves, 'one original Config save');
+    equal(1, Zapret::$serializations, 'one model serialization');
+    equal(rtrim($ipset, "\n"), rtrim(Zapret::$nodes['hostlist']['discordips'], "\n"), 'all 3000 canonical IPv6 entries retained');
+    equal('192.0.2.42', trim(Zapret::$nodes['hostlist']['telegramips']), 'canonical Telegram host');
+    equal($beforeDraft['general'], Zapret::$nodes['general'], 'WAN option map preserved');
+    equal($beforeDraft['hostlist']['mode'], Zapret::$nodes['hostlist']['mode'], 'target mode option map preserved');
+    equal($beforeDraft['strategy'], Zapret::$nodes['strategy'], 'ordinary strategy preserved');
+    equal(VoiceSettingsSnapshot::digest(Zapret::$nodes), $result['snapshot'], 'saved snapshot exact');
+    equal([], Backend::$calls, 'OFF draft must not invoke configd');
+    equal(0, Config::getInstance()->locks, 'OFF draft releases Config lock');
+    $persistedDraft = Zapret::$nodes;
+    $stale = $draftApi->saveDraftAction();
+    equal('failed', $stale['result'], 'old snapshot refused after draft save');
+    $wire = json_decode($manifest, true);
+    $wire['snapshot'] = $result['snapshot'];
+    $draftApi->request = new FakeRequest('POST', $largeDraft, json_encode($wire));
+    $same = $draftApi->saveDraftAction();
+    equal('saved', $same['result'], 'unchanged large OFF draft accepted');
+    equal(0, $same['change_count'], 'unchanged large draft is no-op');
+    equal(1, Config::getInstance()->saves, 'stale and no-op never save again');
+    equal($persistedDraft, Zapret::$nodes, 'stale/no-op keep saved model');
+    equal(0, Config::getInstance()->locks, 'stale/no-op release Config lock');
+    echo "S14_VOICE_LARGE_OFF_DRAFT_OPTION_MAP=PASS\n";
+    Zapret::$nodes = $original;
+    Zapret::$serializations = 0;
+    Config::$instance = null;
+    if (in_array('--draft-only', $argv ?? [], true)) exit(0);
 
     $api = new VoiceController();
     $api->request = new FakeRequest('GET');

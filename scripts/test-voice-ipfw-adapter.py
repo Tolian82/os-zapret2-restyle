@@ -383,10 +383,63 @@ class IPFWAdapterTests(unittest.TestCase):
         with self.assertRaises(IPFWRuleAddRejected) as caught:
             adapter.add_rule(19000, VOICE)
         self.assertNotIn(secret, str(caught.exception))
+        self.assertIsNone(caught.exception.stderr_code)
         with self.assertRaisesRegex(IPFWAdapterError, "command failed"):
             adapter.delete_rule(19000)
         with self.assertRaisesRegex(IPFWAdapterError, "command failed"):
             adapter.list_rules(19000, 19010)
+
+        from voice_ipfw_adapter import IPFW_ADD_STDERR_EXCERPTS
+        for code, excerpt in IPFW_ADD_STDERR_EXCERPTS.items():
+            for stdout, stderr, expected in (
+                ("", excerpt + "\n", code), ("", excerpt, code),
+                (excerpt, "", None), ("", excerpt + " private.example\n", None),
+                ("", "private.example\n" + excerpt, None),
+                ("", excerpt + "\n\n", None), ("", excerpt + "\x1b[0m", None),
+            ):
+                def result(argv, **kwargs):
+                    return subprocess.CompletedProcess(argv, 71, stdout=stdout, stderr=stderr)
+                real = FreeBSDIPFWAdapter(19000, 19010, allow_mutations=True, runner=result)
+                with self.subTest(code=code, expected=expected), \
+                        self.assertRaises(IPFWRuleAddRejected) as caught:
+                    real.add_rule(19000, VOICE)
+                self.assertEqual(expected, caught.exception.stderr_code)
+                self.assertEqual("IPFW rule add command refused", str(caught.exception))
+
+    def test_actual_cli_empty_verify_uses_only_exact_absent_kernel_proof(self):
+        import io
+        from contextlib import redirect_stderr
+        import voice_ipfw_adapter as module
+        from voice_firewall_transaction import VoiceFirewallError
+        manifest = {"rule_base":19000,"rule_max":19099,"rules":{19000:VOICE},"tables":{}}
+        previous = "/test/native-prev"
+        for action,wanted,verify_fails,absent,expected,proof_calls in (
+                ("verify","-",True,True,0,1),
+                ("verify","-",True,False,1,1),
+                ("verify","-",False,True,0,0),
+                ("verify","/test/native-next",True,True,1,0),
+                ("verify-staged","-",True,True,1,0),
+                ("verify-cleanup","-",True,True,1,0),
+                ("install","-",True,True,1,0),
+                ("rollback","-",True,True,1,0),
+                ("commit","-",True,True,1,0)):
+            with self.subTest(action=action,wanted=wanted,absent=absent,verify_fails=verify_fails), \
+                 patch.object(module,"require_lifecycle_lock") as lock, \
+                 patch.object(Path,"stat",return_value=SimpleNamespace(st_uid=0)), \
+                 patch.object(Path,"is_file",return_value=True), \
+                 patch.object(module,"shared_release_manifest",return_value=manifest), \
+                 patch.object(module,"FreeBSDIPFWAdapter") as adapter, \
+                 patch.object(module,"shared_firewall_action",
+                    side_effect=VoiceFirewallError("native query failed") if verify_fails else None) as verify, \
+                 patch("voice_live_inspect._ipfw_kernel_confirmed_absent",return_value=absent) as proof, \
+                 redirect_stderr(io.StringIO()):
+                self.assertEqual(expected,module.main(
+                    ["voice_ipfw_adapter.py","shared",action,previous,wanted]))
+                verify.assert_called_once()
+                self.assertEqual(proof.call_count,proof_calls)
+                self.assertEqual(lock.call_count,2 if expected==0 and proof_calls else 1)
+                self.assertEqual(adapter.call_args.kwargs["allow_mutations"],
+                                 action in ("install","rollback","commit"))
 
     def test_original_cli_requires_typed_add_and_completed_rollback(self):
         import io
@@ -399,9 +452,9 @@ class IPFWAdapterTests(unittest.TestCase):
         argv = ["voice_ipfw_adapter.py", "shared", "install",
                 "/test/native-prev", "/test/native-next"]
 
-        def rejected(*_):
+        def rejected(*_, code=None):
             try:
-                raise IPFWRuleAddRejected("IPFW rule add command refused")
+                raise IPFWRuleAddRejected("IPFW rule add command refused", stderr_code=code)
             except IPFWRuleAddRejected as original:
                 raise VoiceFirewallError(
                     "Voice IPFW activation failed; previous owned state restored"
@@ -423,6 +476,12 @@ class IPFWAdapterTests(unittest.TestCase):
         self.assertEqual(1, rc)
         self.assertEqual("ipfw-attach-failure=rule-add-rejected\n", out)
         self.assertEqual("ERROR: IPFW_ATTACH_FAILED\n", err)
+        rc, out, err = run(lambda *_: rejected(code="invalid-argument"))
+        self.assertEqual((1, "ipfw-attach-failure=rule-add-rejected:stderr=invalid-argument\n",
+                          "ERROR: IPFW_ATTACH_FAILED\n"), (rc, out, err))
+        rc, out, err = run(lambda *_: rejected(code="invalid-argument secret"))
+        self.assertEqual((1, "ipfw-attach-failure=rule-add-rejected\n",
+                          "ERROR: IPFW_ATTACH_FAILED\n"), (rc, out, err))
         for failure in (
             VoiceFirewallError("Voice IPFW activation failed; previous owned state restored"),
             VoiceFirewallError("Voice IPFW activation failed; rollback incomplete; appliance inspection required"),

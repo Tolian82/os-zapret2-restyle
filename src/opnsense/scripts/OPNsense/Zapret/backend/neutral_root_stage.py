@@ -28,7 +28,8 @@ from neutral_root_manifest import RootCandidate
 from neutral_root_refs import (attest_sealed_original, SealedRefsRefused,
                                _open_parent, _open_dir, _verify_dir_still,
                                _identity)
-from shared_apply_operation import SharedApplyOperation, DEFAULT_ROOT, SharedOperationError
+from shared_apply_operation import (SharedApplyOperation, DEFAULT_ROOT, SharedOperationError,
+    AUTO_REMOVE_S10_PREPARED_PHASES)
 from shared_apply_seal import WORK, verify_seal, SharedBundleError
 from voice_ipfw_adapter import require_lifecycle_lock
 
@@ -59,7 +60,8 @@ def _journal(generation: str, *, journal_root: Path, owner_uid: int,
              found_plan_sha256: str | None = None) -> tuple[dict, str]:
     try:
         record = SharedApplyOperation(journal_root, owner=owner_uid).read()
-        if (type(record) is not dict or record.get("phase") != "prepared" or
+        if (type(record) is not dict or record.get("phase") not in
+                ("prepared",*AUTO_REMOVE_S10_PREPARED_PHASES) or
                 type(record.get("detail")) is not dict or
                 record["detail"].get("id") != generation or
                 ("found" in record) != (found_plan_sha256 is not None) or
@@ -67,6 +69,11 @@ def _journal(generation: str, *, journal_root: Path, owner_uid: int,
                  (type(found_plan_sha256) is not str or
                   record["found"]["plan_sha256"] != found_plan_sha256))):
             raise RootStageRefused("ORIGINAL_PREPARED_OWNER_REQUIRED")
+        if record["phase"] in AUTO_REMOVE_S10_PREPARED_PHASES:
+            from shared_apply_operation import native_read_auto_remove_s10_prepared
+            if (found_plan_sha256 is not None or owner_uid!=0 or
+                    native_read_auto_remove_s10_prepared(record)!=record):
+                raise RootStageRefused("ORIGINAL_AUTO_REMOVE_ROOT_OWNER_REQUIRED")
         # The original sealed candidate hash must be this same operation's
         # immutable candidate. Exact record validation stays with original code.
         candidate_sha = record["detail"]["candidate"]
@@ -137,6 +144,9 @@ def _original_preflight(*, generation: str, root_bytes: bytes,
         raise RootStageRefused("ORIGINAL_ROOT_SOURCE_MODE_INVALID")
     before, candidate_sha = _journal(generation, journal_root=journal_root,
                                      owner_uid=owner_uid, found_plan_sha256=found_plan_sha256)
+    if before["phase"] in AUTO_REMOVE_S10_PREPARED_PHASES and (
+            not schema3 or mode!="auto" or enabled is not True):
+        raise RootStageRefused("ORIGINAL_AUTO_REMOVE_ROOT_SCHEMA_REQUIRED")
     try:
         if schema3:
             # Same S10a writer and one original seal, with the REAL final
@@ -205,6 +215,12 @@ def attest_prepared_source_root(*, source, candidate_sha256: str,
             not _original_plan_matches(parent=parent, generation=generation,
                                        journal=record, owner_uid=owner_uid)):
         raise RootStageRefused("ORIGINAL_PREPARED_SOURCE_IDENTITY_MISMATCH")
+    from shared_apply_operation import _auto_remove_s10_seal_sha256
+    if record["phase"] in AUTO_REMOVE_S10_PREPARED_PHASES and (
+            source.mode!="auto" or enabled is not True or
+            source.final_args_sha256==source.original_args_sha256 or
+            source.original_seal_sha256!=_auto_remove_s10_seal_sha256(record)):
+        raise RootStageRefused("ORIGINAL_AUTO_REMOVE_SOURCE_SCOPE")
     if source.mode == "auto" and source.native_candidate_sha256 != digest:
         raise RootStageRefused("ORIGINAL_AUTO_CANDIDATE_IDENTITY_MISMATCH")
     work = parent / generation
@@ -319,14 +335,82 @@ def verify_prepared_recovery_pin(*, record: dict, parent: Path,
     if (record.get("phase") != "prepared" or "found" in record or
             not ("manifest" in record or "previous_manifest" in record)):
         raise RootStageRefused("RECOVERY_NOT_PREPARED")
-    # Reuse the same exact root/seal/plan verification for both immutable
-    # generations. Never mistake the aborted new root for the old owner.
-    for key, detail_key in (("manifest", "detail"),
-                            ("previous_manifest", "previous")):
-        if key in record:
-            _verify_original_pinned_root(detail=record[detail_key],
-                                         binding=record[key], parent=parent,
-                                         owner_uid=owner_uid)
+    verify_original_operation_pins(record=record, parent=parent,
+                                   owner_uid=owner_uid)
+
+
+def verify_original_operation_pins(*, record: dict, parent: Path,
+                                   owner_uid: int) -> None:
+    """Check both immutable pins at an original WAL transition.
+
+    This verifies only the immutable plan, root and release seal. It cannot
+    replace the phase-specific physical/Config/P2 evidence or grant a
+    transition. A Found plan is additionally pinned by its original WAL.
+    """
+    from shared_apply_operation import _validate_record
+    try:
+        _validate_record(record)
+        if not ("manifest" in record or "previous_manifest" in record):
+            raise RootStageRefused("ORIGINAL_OPERATION_PIN_REQUIRED")
+        for key, detail_key in (("manifest", "detail"),
+                                ("previous_manifest", "previous")):
+            if key in record:
+                _verify_original_pinned_root(
+                    detail=record[detail_key], binding=record[key],
+                    parent=parent, owner_uid=owner_uid)
+        if "auto_remove_recovery" in record:
+            # Validated bounded historical record, never the active owner.
+            # Both original roots and the fresh immutable seal remain pinned.
+            from auto_detect_origin_map import _capture_file, verify_learning_retired_successor
+            from shared_apply_seal import SEAL
+            marker=record["auto_remove_recovery"]
+            history=marker["restored_record"]
+            verify_original_operation_pins(record=history,parent=parent,owner_uid=owner_uid)
+            work=parent/record["detail"]["id"]
+            raw=_capture_file(work/SEAL,1024,owner_uid)
+            sealed=verify_seal(work,owner=owner_uid)
+            restore=history["auto_remove_restore"]
+            if (hashlib.sha256(raw).hexdigest()!=marker["candidate_seal_sha256"] or
+                    json.loads(raw)!=sealed or sealed.get("id")!=record["detail"]["id"] or
+                    verify_learning_retired_successor(parent/history["previous"]["id"],work,
+                        history["previous"]["candidate"],record["detail"]["candidate"],
+                        restore["restored_tree_sha256"])!=tuple(
+                        (name,after) for name,_,after in restore["managed_postimages"]) or
+                    _capture_file(work/SEAL,1024,owner_uid)!=raw or
+                    verify_seal(work,owner=owner_uid)!=sealed):
+                raise RootStageRefused("ORIGINAL_AUTO_REMOVE_RECOVERY_SEAL_CHANGED")
+        origin = record.get("running_auto_origin", {})
+        if {"rebuilt", "recovery"} & origin.keys():
+            from auto_detect_origin_map import _capture_file
+            from shared_apply_seal import SEAL
+            from shared_apply_operation import _running_auto_candidate_seal_sha256
+            recovery = origin.get("recovery")
+            rebuilt = origin.get("rebuilt")
+            # Verify each immutable attempt, including the unbound initial
+            # intention, without rewriting or projecting a terminal owner.
+            pins = []
+            if rebuilt is not None:
+                pins.append((rebuilt["original_detail"], origin["retirement"]["candidate_seal_sha256"]))
+            if recovery is not None:
+                pins.append((recovery["failed_detail"], (rebuilt["candidate_seal_sha256"]
+                    if rebuilt is not None else origin["retirement"]["candidate_seal_sha256"])))
+            pins.append((record["detail"], _running_auto_candidate_seal_sha256(record)))
+            for detail, expected in pins:
+                work = parent / detail["id"]
+                raw = _capture_file(work / SEAL, 1024, owner_uid)
+                if (hashlib.sha256(raw).hexdigest() != expected or
+                        json.loads(raw) != verify_seal(work, owner=owner_uid) or
+                        _capture_file(work / SEAL, 1024, owner_uid) != raw):
+                    raise RootStageRefused("ORIGINAL_RUNNING_AUTO_RECOVERY_SEAL_CHANGED")
+            if recovery is not None and recovery["failed_manifest"] is not None:
+                _verify_original_pinned_root(detail=recovery["failed_detail"],
+                    binding=recovery["failed_manifest"], parent=parent, owner_uid=owner_uid)
+        if "found" in record and not _original_plan_matches(
+                parent=parent, generation=record["detail"]["id"],
+                journal=record, owner_uid=owner_uid):
+            raise RootStageRefused("ORIGINAL_FOUND_OPERATION_PLAN_CHANGED")
+    except (SharedOperationError, OSError, ValueError, KeyError, TypeError):
+        raise RootStageRefused("ORIGINAL_OPERATION_PIN_REFUSED") from None
 
 
 def _verify_original_pinned_root(*, detail: dict, binding: dict,

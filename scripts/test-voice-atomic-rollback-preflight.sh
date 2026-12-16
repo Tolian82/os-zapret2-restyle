@@ -65,6 +65,57 @@ assert_candidate
     exit 1
 }
 
+# A failed backup move can have changed the destination before reporting
+# failure. Never move the parked candidate into an existing directory (mv
+# would nest it there), or follow a newly appeared symlink. Retain all images.
+for outcome in renamed foreign-directory dangling-symlink; do
+    fault_root="${dir}/uncertain-${outcome}"
+    fault_active="${fault_root}/runtime-v2"
+    fault_backup="${fault_root}/backup-runtime"
+    fault_park="${fault_active}.rollback-old.$$"
+    mkdir -p "${fault_active}" "${fault_backup}"
+    printf '%s\n' candidate > "${fault_active}/owner"
+    printf '%s\n' original > "${fault_backup}/owner"
+    if (
+        mv() {
+            if [ "$1" = "${fault_backup}" ] && [ "$2" = "${fault_active}" ]; then
+                case "${outcome}" in
+                    renamed) command mv "$@" || exit 91 ;;
+                    foreign-directory)
+                        mkdir "${fault_active}" || exit 92
+                        printf '%s\n' foreign > "${fault_active}/owner" || exit 93 ;;
+                    dangling-symlink)
+                        ln -s "${fault_root}/missing" "${fault_active}" || exit 94 ;;
+                esac
+                return 1
+            fi
+            command mv "$@"
+        }
+        atomic_restore_tree "${fault_active}" "${fault_backup}" 2>/dev/null
+    ); then
+        echo "FAIL: uncertain backup move reported success: ${outcome}" >&2; exit 1
+    fi
+    [ -f "${fault_park}/owner" ] &&
+    [ "$(cat "${fault_park}/owner")" = candidate ] || {
+        echo "FAIL: uncertain backup move did not preserve parked candidate: ${outcome}" >&2; exit 1
+    }
+    case "${outcome}" in
+        renamed)
+            [ "$(cat "${fault_active}/owner")" = original ] &&
+            [ ! -e "${fault_backup}" ] &&
+            [ ! -e "${fault_active}/$(basename "${fault_park}")" ] || exit 1 ;;
+        foreign-directory)
+            [ "$(cat "${fault_active}/owner")" = foreign ] &&
+            [ "$(cat "${fault_backup}/owner")" = original ] &&
+            [ ! -e "${fault_active}/$(basename "${fault_park}")" ] || exit 1 ;;
+        dangling-symlink)
+            [ -L "${fault_active}" ] &&
+            [ "$(readlink "${fault_active}")" = "${fault_root}/missing" ] &&
+            [ "$(cat "${fault_backup}/owner")" = original ] || exit 1 ;;
+    esac
+    echo "PASS: uncertain backup move preserves all available images: ${outcome}"
+done
+
 # An unknown pre-existing parked release must not be erased or overwritten.
 park="${active}.rollback-old.$$"
 mkdir "${park}"
@@ -224,5 +275,96 @@ fi
     echo "FAIL: operation-ID backup window was not preserved" >&2; exit 1
 }
 echo "PASS: deterministic shared Apply ID retains both exact interrupted-rename witnesses"
+
+# Nonzero move status does not establish that the rename did not happen.
+# Retain the actual directory layout if an activation destination is occupied.
+for outcome in renamed foreign-directory dangling-symlink backup-renamed activation-not-moved backup-not-moved; do
+    fault_root="${dir}/install-uncertain-${outcome}"
+    fault_source="${fault_root}/source"
+    fault_active="${fault_root}/active"
+    fault_backups="${fault_root}/backups"
+    fault_stage="${fault_root}/.active.stage.${tid}"
+    fault_park="${fault_root}/.active.old.${tid}"
+    fault_backup="${fault_backups}/active-${tid}"
+    mkdir -p "${fault_source}" "${fault_active}" "${fault_backups}"
+    printf '%s\n' proposed > "${fault_source}/owner"
+    printf '%s\n' original > "${fault_active}/owner"
+    if (
+        atomic_copy_tree() { mkdir -p "$2" && cp -R "$1/." "$2/"; }
+        mv() {
+            if [ "$1" = "${fault_park}" ] && [ "$2" = "${fault_backup}" ]; then
+                case "${outcome}" in
+                    backup-renamed) command mv "$@" || exit 91; return 1 ;;
+                    backup-not-moved) return 1 ;;
+                esac
+            fi
+            if [ "$1" = "${fault_stage}" ] && [ "$2" = "${fault_active}" ]; then
+                case "${outcome}" in
+                    renamed) command mv "$@" || exit 92 ;;
+                    foreign-directory)
+                        mkdir "${fault_active}" || exit 93
+                        printf '%s\n' foreign > "${fault_active}/owner" || exit 94 ;;
+                    dangling-symlink)
+                        ln -s "${fault_root}/missing" "${fault_active}" || exit 95 ;;
+                    activation-not-moved) : ;;
+                    *) exit 96 ;;
+                esac
+                return 1
+            fi
+            command mv "$@"
+        }
+        atomic_install_tree "${fault_source}" "${fault_active}" "${fault_backups}" "${tid}" 2>/dev/null
+    ); then
+        echo "FAIL: uncertain install move reported success: ${outcome}" >&2; exit 1
+    fi
+    [ "$(cat "${fault_source}/owner")" = proposed ] || exit 1
+    case "${outcome}" in
+        activation-not-moved|backup-not-moved)
+            [ "$(cat "${fault_active}/owner")" = original ] &&
+            [ ! -e "${fault_stage}" ] && [ ! -e "${fault_park}" ] &&
+            [ ! -e "${fault_backup}" ] || exit 1
+            echo "PASS: ordinary failed install move retains original: ${outcome}"
+            continue ;;
+    esac
+    [ -f "${fault_backup}/owner" ] &&
+    [ "$(cat "${fault_backup}/owner")" = original ] &&
+    [ ! -e "${fault_active}/$(basename "${fault_backup}")" ] || {
+        echo "FAIL: uncertain install did not preserve original backup: ${outcome}" >&2; exit 1
+    }
+    case "${outcome}" in
+        renamed)
+            [ "$(cat "${fault_active}/owner")" = proposed ] &&
+            [ ! -e "${fault_stage}" ] || exit 1 ;;
+        foreign-directory)
+            [ "$(cat "${fault_active}/owner")" = foreign ] &&
+            [ "$(cat "${fault_stage}/owner")" = proposed ] || exit 1 ;;
+        dangling-symlink)
+            [ -L "${fault_active}" ] &&
+            [ "$(readlink "${fault_active}")" = "${fault_root}/missing" ] &&
+            [ "$(cat "${fault_stage}/owner")" = proposed ] || exit 1 ;;
+        backup-renamed)
+            [ ! -e "${fault_active}" ] && [ ! -e "${fault_park}" ] &&
+            [ "$(cat "${fault_stage}/owner")" = proposed ] || exit 1 ;;
+    esac
+    echo "PASS: uncertain install preserves all available images: ${outcome}"
+done
+
+# Positive control: normal successful install still replaces the active
+# image, preserves the separate backup and leaves the source untouched.
+control="${dir}/install-success"
+mkdir -p "${control}/source" "${control}/active" "${control}/backups"
+printf '%s\n' proposed > "${control}/source/owner"
+printf '%s\n' original > "${control}/active/owner"
+reported=$(
+    atomic_copy_tree() { mkdir -p "$2" && cp -R "$1/." "$2/"; }
+    atomic_install_tree "${control}/source" "${control}/active" "${control}/backups" "${tid}"
+) || exit 1
+[ "${reported}" = "${control}/backups/active-${tid}" ] &&
+[ "$(cat "${control}/active/owner")" = proposed ] &&
+[ "$(cat "${control}/source/owner")" = proposed ] &&
+[ "$(cat "${reported}/owner")" = original ] &&
+[ ! -e "${control}/.active.stage.${tid}" ] &&
+[ ! -e "${control}/.active.old.${tid}" ] || exit 1
+echo "PASS: normal install returns separate original backup"
 
 echo "PASS: atomic rollback and install preserve unknown crash artifacts"

@@ -17,7 +17,7 @@ import stat
 import sys
 import tempfile
 
-from ipset_policy import IPSetError, LISTS, parse_ipset
+from ipset_policy import MAX_MANIFEST_BYTES, IPSetError, LISTS, parse_ipset
 
 class ExclusionError(ValueError):
     pass
@@ -117,7 +117,7 @@ def domain_aware(tokens: list[str]) -> bool:
 def attest_manifest(release: Path, expected_ipset: Path) -> dict:
     try:
         manifest_path = release / "ipset-manifest.json"
-        if manifest_path.is_symlink() or manifest_path.stat().st_size > 65536:
+        if manifest_path.is_symlink() or manifest_path.stat().st_size > MAX_MANIFEST_BYTES:
             raise ExclusionError("unsafe prepared IPSET manifest")
         data = json.loads(manifest_path.read_text(encoding="utf-8"))
         if data.get("schema_version") != 1 or set(data.get("lists", {})) != set(LISTS):

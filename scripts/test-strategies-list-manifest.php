@@ -90,6 +90,17 @@ Manifest::validate(encodeManifest($edited), $saved,
     ['hostlist' => ['userdomains' => $large . "one-more.example\n"]], true);
 ++$count;
 
+// Preview reuses the same manifest but cannot describe a newer saved model
+// than the displayed draft when unchanged large manual fields are omitted.
+Manifest::validate(encodeManifest($manifest), $saved, [], false, true);
+++$count;
+$newer = $saved;
+$newer['hostlist']['userdomains'] .= "newer.example\n";
+Manifest::validate(encodeManifest($manifest), $newer, [], false);
+expectManifestRefusal(fn() => Manifest::validate(
+    encodeManifest($manifest), $newer, [], false, true), 'stale preview generation');
+++$count;
+
 // A found-only edit retains the one preexisting protected found-intent upload.
 $edited = $manifest;
 $edited['sources']['youtube_found']['changed'] = true;

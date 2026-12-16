@@ -31,3 +31,5 @@ jobs:
           bash scripts/verify-pr-revisions.sh "$BASE_SHA" "$HEAD_SHA" "$PR_TITLE"
       - name: Enforce native Actions workload budget and non-cancelling release safeguards
         run: python3 scripts/test-github-workflow-budget.py
+      - name: Validate reusable disposable native bootstrap control flow
+        run: python3 scripts/stage2-opnsense-s14-bootstrap-template.py --self-test

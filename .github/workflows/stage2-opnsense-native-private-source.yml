@@ -1,16 +1,13 @@
 name: Stage 2 signed private curl in official native OPNsense package
 
+# Frozen _59 pre-cutover witness. Current provider/private-source
+# qualification belongs to the central native package and production-build
+# gates, not this historical revision's identity and legacy-pipeline assertions.
 on:
-  pull_request:
-    paths:
-      - scripts/stage2-opnsense-native-private-source.py
-      - scripts/test-stage2-opnsense-native-private-source.py
-      # Historical _59-only fixture: changes to the current private builder are
-      # qualified by stage2-native-production-build and Stage 5, not this
-      # immutable earlier source-revision witness.
-      - scripts/check-curl-impersonate.sh
-      - scripts/run-curl-impersonate.sh
   workflow_dispatch:
+
+env:
+  HISTORICAL_PROJECT_SHA: f4cad48989a5f04bc9935b38ae15ead205bddda7
 
 permissions:
   contents: read
@@ -23,7 +20,7 @@ jobs:
     steps:
       - uses: actions/checkout@v6
         with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          ref: ${{ env.HISTORICAL_PROJECT_SHA }}
       - uses: actions/setup-python@v6
         with:
           python-version: "3.13"
@@ -48,4 +45,4 @@ jobs:
             /usr/local/bin/python3 scripts/stage0-opnsense-guest-readonly.py
             pkg update -f
             pkg install -y git python313 ca_root_nss
-            GITHUB_ACTIONS=true ZAPRET2_STAGE0_DISPOSABLE_OFFICIAL_MK=1 ZAPRET2_STAGE0_PROJECT_SHA="${{ github.event.pull_request.head.sha || github.sha }}" /usr/local/bin/python3 scripts/stage2-opnsense-native-private-source.py
+            GITHUB_ACTIONS=true ZAPRET2_STAGE0_DISPOSABLE_OFFICIAL_MK=1 ZAPRET2_STAGE0_PROJECT_SHA="${{ env.HISTORICAL_PROJECT_SHA }}" /usr/local/bin/python3 scripts/stage2-opnsense-native-private-source.py

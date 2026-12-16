@@ -51,10 +51,26 @@ class NativeLifecycle:
         self.child = child
         self.monitor = monitor
 
+    def _run_joined_native(self, command, *, budget: float, environment=None):
+        # Reuse the original joined transport. No new lock, signal, writer or
+        # runtime executor: the resource parent owns FD9 until the actual
+        # native shell completes, even after a deadline refusal.
+        backend = str(Path(__file__).resolve().parent / "backend")
+        sys.path.insert(0, backend)
+        try:
+            from neutral_schema3_quiescent_preimage import _run_bound_restore_joined
+            return _run_bound_restore_joined(command, pass_fds=(9,), budget=budget,
+                capture_output=True, environment=environment, text_mode=True)
+        finally:
+            sys.path.pop(0)
+
     def _invoke(self, operation: str) -> int:
-        result = subprocess.run([str(self.script), operation], pass_fds=(9,),
-                                capture_output=True, text=True, timeout=180,
-                                check=False)
+        command = [str(self.script), operation]
+        if operation == "strategy-lab-status":
+            result = subprocess.run(command, pass_fds=(9,), capture_output=True,
+                                    text=True, timeout=180, check=False)
+        else:
+            result = self._run_joined_native(command, budget=180)
         if result.returncode not in (0, 1):
             raise TransactionError(
                 f"native service {operation} returned {result.returncode}: "
@@ -81,7 +97,44 @@ class NativeLifecycle:
             raise TransactionError("malformed previous native common owner witness")
         return {"id": match[1], "page": match[2], "candidate": match[3]}
 
-    def start_trial_native_common_apply(self) -> None:
+    def assert_remove_trial_admitted(self) -> None:
+        # Preserve the ordinary gate; only its exact immutable-owner refusal
+        # can select the already existing read-only RUNNING All/List gate.
+        # Neither gate grants physical authority or changes the shared WAL.
+        gate = self.script.parent / "backend" / "shared_apply_operation.py"
+
+        def observe(action):
+            return subprocess.run(
+                [sys.executable, str(gate), "native-gate", action],
+                pass_fds=(9,), capture_output=True, text=True, timeout=180,
+                check=False,
+            )
+
+        result = observe("common-apply")
+        if result.returncode == 0 and not result.stdout:
+            return
+        reason = "native Remove trial not admitted before Stop"
+        if (result.returncode == 69 and not result.stdout and
+                result.stderr.strip() == (
+                    "ERROR: shared Apply operation cannot advance: native common "
+                    "lifecycle gate blocked: immutable-root-preflight-required"
+                )):
+            reason += ": immutable-root-preflight-required"
+            bound = observe("common-bound-list-running-stage")
+            if bound.returncode == 0 and not bound.stdout and not bound.stderr:
+                return
+            # Only the typed schema mismatch can select the already
+            # qualified original RUNNING Auto owner. Never fallback from
+            # an unknown/incomplete List observation or transport failure.
+            if (bound.returncode == 69 and not bound.stdout and bound.stderr.strip() ==
+                    "ERROR: shared Apply operation cannot advance: bound List Apply requires ordinary terminal schema1"):
+                auto = observe("common-bound-no-change-stage")
+                if (auto.returncode == 0 and not auto.stderr and
+                        re.fullmatch(r"bound-no-change-owner=[a-f0-9]{32}\n",auto.stdout)):
+                    return
+        raise TransactionError(reason)
+
+    def start_trial_native_common_apply(self) -> str:
         """Start the REAL freshly compiled unchanged Strategies+Voice Apply.
 
         The resource journal is already in 'restarting' after exact
@@ -90,10 +143,9 @@ class NativeLifecycle:
         """
         environment = dict(os.environ)
         environment["EXTRA_RESOURCES_NATIVE_REMOVE_TRIAL"] = "1"
-        result = subprocess.run(
+        result = self._run_joined_native(
             [str(self.script), "extra-resources-native-trial"],
-            env=environment, pass_fds=(9,),
-            capture_output=True, text=True, timeout=300, check=False,
+            environment=environment, budget=300,
         )
         lines = result.stdout.strip().splitlines()
         if result.returncode != 0 or not lines or not re.fullmatch(
@@ -103,6 +155,44 @@ class NativeLifecycle:
                 "native common Remove trial not attested: " +
                 (result.stderr or result.stdout).strip()[:300]
             )
+        return lines[-1].split("=", 1)[1]
+
+    def verify_remove_committed_binding(self, owner: dict, binding: dict) -> None:
+        """Check exact committed WAL and seal before Start or inode deletion."""
+        if owner != binding["owner"]:
+            raise TransactionError("committed native Remove owner mismatch")
+        gate = self.script.parent / "backend" / "shared_apply_operation.py"
+        reply = subprocess.run(
+            [sys.executable, str(gate), "remove-verify-committed", owner["id"], binding["seal_sha256"]],
+            pass_fds=(9,), capture_output=True, text=True, timeout=180, check=False,
+        )
+        if reply.returncode != 0 or reply.stdout != "remove-committed-bound=" + owner["id"] + "\n":
+            raise TransactionError("committed native Remove binding not attested")
+
+    def recover_auto_remove_native_common_apply(self, owner: dict) -> str:
+        """Only pre-commit rollback may return RESTORED."""
+        return self._recover_auto_remove(owner,terminal="RESTORED")
+
+    def recover_committing_auto_remove_native_common_apply(self, owner: dict) -> str:
+        """Only irreversible completion may return REMOVED."""
+        return self._recover_auto_remove(owner,terminal="REMOVED")
+
+    def _recover_auto_remove(self, owner: dict, *, terminal: str) -> str:
+        """Join the same original resource dispatcher under borrowed FD9."""
+        from extra_resources_transaction import _validate_native_owner
+        old = _validate_native_owner(owner)
+        environment = dict(os.environ)
+        environment["EXTRA_RESOURCES_NATIVE_REMOVE_RESTORE"] = "1"
+        gate = self.script.parent / "backend" / "auto_detect_effective_known.py"
+        result = self._run_joined_native(
+            [sys.executable,str(gate),"dispatch-auto-remove-recovery",
+             old["id"],old["page"],old["candidate"]],
+            environment=environment,budget=900)
+        if result.returncode == 0:
+            for receipt in ("NOT_APPLICABLE",terminal):
+                if result.stdout == "native-auto-remove-dispatch="+receipt+"\n":
+                    return receipt
+        raise TransactionError("RESTORE_FAILED: Auto Remove recovery outcome uncertain")
 
     def recover_prepared_native_common_apply(self, owner: dict) -> bool:
         """Cold-complete ONLY a proven zero-mutation shared PREPARED trial.
@@ -115,11 +205,10 @@ class NativeLifecycle:
         old = _validate_native_owner(owner)
         environment = dict(os.environ)
         environment["EXTRA_RESOURCES_NATIVE_REMOVE_RESTORE"] = "1"
-        result = subprocess.run(
+        result = self._run_joined_native(
             [str(self.script), "extra-resources-native-recover-prepared",
              old["id"], old["page"], old["candidate"]],
-            env=environment, pass_fds=(9,), capture_output=True,
-            text=True, timeout=180, check=False,
+            environment=environment, budget=180,
         )
         if result.returncode != 0:
             raise TransactionError("RESTORE_FAILED: prepared native trial not qualified")
@@ -143,11 +232,10 @@ class NativeLifecycle:
         old = _validate_native_owner(owner)
         environment = dict(os.environ)
         environment["EXTRA_RESOURCES_NATIVE_REMOVE_RESTORE"] = "1"
-        result = subprocess.run(
+        result = self._run_joined_native(
             [str(self.script), "extra-resources-native-restore-previous",
              old["id"], old["page"], old["candidate"]],
-            env=environment, pass_fds=(9,),
-            capture_output=True, text=True, timeout=180, check=False,
+            environment=environment, budget=180,
         )
         # The existing common boot prints its own receipt; so does the
         # shared journal rewind. The LAST line is the native verified owner.

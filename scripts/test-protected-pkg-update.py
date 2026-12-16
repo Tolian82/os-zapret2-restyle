@@ -145,6 +145,16 @@ class ProtectedPkgUpdate(unittest.TestCase):
         self.assertNotIn(private, m.restore_finish_evidence(
             result([], 70, stderr="pkg-update-finish-failed=boot\n" + private)))
         self.assertIn('pkg-update-finish-failed=boot', SERVICE.read_text())
+        # S13: protected finish must call the original Common Start-mode
+        # admission. A bound Auto predecessor requires a new linked WAL,
+        # while the previous bare Boot path would reject it before Start.
+        service_source = SERVICE.read_text()
+        self.assertIn('shared_apply_boot_service "${_pkg_new_owner}" start',
+                      service_source)
+        bound_start_gate = service_source.split('shared_apply_boot_service()\n{', 1)[1].split('\n}', 1)[0]
+        self.assertIn('if [ "${2:-}" = start ]; then', bound_start_gate)
+        self.assertIn('preflight_shared_apply_journal common-bound-start', bound_start_gate)
+        self.assertIn('shared_apply_saved_start_public_service "$_shared_boot_id"', bound_start_gate)
         self.assertIn('native-common-boot-guard=execute', SERVICE.read_text())
         self.assertIn('native-common-boot-guard=receipt', SERVICE.read_text())
 
@@ -164,6 +174,10 @@ class ProtectedPkgUpdate(unittest.TestCase):
             r"(?ms)^pkg_update_finish_service\(\)\n\{.*?^\}",
             SERVICE.read_text())
         self.assertIsNotNone(match)
+        selector = re.search(
+            r"(?ms)^ordinary_service_owner_service\(\)\n\{.*?^\}",
+            SERVICE.read_text())
+        self.assertIsNotNone(selector)
         with tempfile.TemporaryDirectory() as temp:
             runtime = Path(temp) / "runtime.sh"
             runtime.write_text(
@@ -174,7 +188,7 @@ class ProtectedPkgUpdate(unittest.TestCase):
                 ' *) exit 69 ;;\n'
                 'esac\n')
             runtime.chmod(0o755)
-            harness = match.group() + """
+            harness = selector.group() + "\n" + match.group() + """
 status_calls=0
 shared_apply_status_service() {
     status_calls=$((status_calls + 1))
@@ -185,7 +199,11 @@ wan_first_service() { return 0; }
 extra_resources_block_pending_start_service() { return 0; }
 shared_apply_has_record_service() { [ "${OWNER_MODE:-legacy}" = common ]; }
 shared_apply_inspect_service() { printf 'committed original\\n'; }
-shared_apply_boot_service() { return "${BOOT_RC:-0}"; }
+shared_apply_boot_service() {
+    # Genuine original caller must choose Start, not unqualified Boot.
+    [ "$#" -eq 2 ] && [ "$2" = start ] || return 69
+    return "${BOOT_RC:-0}"
+}
 start_service() { return "${START_RC:-0}"; }
 pkg_update_finish_service pkg-update-finish sha version
 """
@@ -376,6 +394,34 @@ pkg_update_finish_service pkg-update-finish sha version
             with self.assertRaisesRegex(
                     RuntimeError, "NATIVE_STABLE_RELEASE_CACHE_NOT_QUALIFIED"):
                 fixture.seed_qualified_stable_tag_for_disposable_guest(OfficialUpstream())
+
+    def test_inventory_cache_requires_explicit_disposable_scope(self):
+        from types import SimpleNamespace
+        fixture_path = ROOT / "scripts" / "stage5-native-protected-update.py"
+        spec = importlib.util.spec_from_file_location("inventory_cache_fixture", fixture_path)
+        fixture = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(fixture)
+        env = {"GITHUB_ACTIONS": "true", "ZAPRET2_S04C_DISPOSABLE_NATIVE": "1",
+               "ZAPRET2_STAGE0_DISPOSABLE_OFFICIAL_MK": "1",
+               "ZAPRET2_STAGE2_REAL_CLEAN_INSTALL": "1", "ZAPRET2_NATIVE_BUILD_CI": "1"}
+        upstream = SimpleNamespace(RELEASE="v1.0.7")
+        class BeforeCacheAccess(Exception):
+            pass
+        with mock.patch.object(fixture.os, "geteuid", return_value=0), \
+             mock.patch.object(fixture.os, "uname", return_value=SimpleNamespace(sysname="FreeBSD")), \
+             mock.patch.object(fixture, "Path", side_effect=BeforeCacheAccess) as path:
+            for key in env:
+                with mock.patch.dict(fixture.os.environ, {k:v for k,v in env.items() if k != key}, clear=True):
+                    with self.assertRaisesRegex(RuntimeError, "NATIVE_STABLE_RELEASE_CACHE_NOT_QUALIFIED"):
+                        fixture.seed_qualified_stable_tag_for_disposable_guest(upstream, inventory=True)
+            path.assert_not_called()
+            with mock.patch.dict(fixture.os.environ, env, clear=True):
+                with self.assertRaisesRegex(RuntimeError, "NATIVE_STABLE_RELEASE_CACHE_SCOPE_INVALID"):
+                    fixture.seed_qualified_stable_tag_for_disposable_guest(upstream, inventory=True, early_start=True)
+                path.assert_not_called()
+                with self.assertRaises(BeforeCacheAccess):
+                    fixture.seed_qualified_stable_tag_for_disposable_guest(upstream, inventory=True)
+                path.assert_called_once_with("/var/db/zapret2-restyle")
 
     def test_single_fd9_owner_and_deferred_postinstall(self):
         service = SERVICE.read_text()

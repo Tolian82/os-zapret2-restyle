@@ -22,12 +22,19 @@ def outcome(action, case='ok'):
         return SimpleNamespace(returncode=0, stdout='', stderr='')
     if case == 'foreign_failure':
         return SimpleNamespace(returncode=69, stdout='', stderr='other failure')
+    if case == 'foreign_69':
+        return SimpleNamespace(returncode=69, stdout='', stderr='unrelated failure')
+    if case == 'old_engine_restart':
+        return SimpleNamespace(returncode=1, stdout='',
+            stderr='ERROR: zapret2 runtime is not installed or installation is incomplete')
     if case == 'engine_first_start':
         return SimpleNamespace(returncode=1, stdout='',
             stderr='ERROR: zapret2 runtime is not installed or installation is incomplete')
     if action == 'start':
         return SimpleNamespace(returncode=64, stdout='',
             stderr='ERROR: WAN_REQUIRED: Select a WAN interface')
+    if action == 'restart':
+        return SimpleNamespace(returncode=69, stdout='', stderr='')
     return SimpleNamespace(returncode=1, stdout='',
                            stderr='ERROR: zapret2 runtime is not installed or installation is incomplete')
 
@@ -57,6 +64,7 @@ class ColdServiceContracts(unittest.TestCase):
                                    'reconfigure', 'status'])
         self.assertEqual(result['actions'], list(mod.ACTIONS))
         self.assertTrue(result['wan_first_missing_wan'])
+        self.assertTrue(result['restart_stopped_refused'])
         self.assertFalse(result['boot_tested'])
         self.assertFalse(result['common_running_owner_tested'])
 
@@ -72,6 +80,24 @@ class ColdServiceContracts(unittest.TestCase):
     def test_unexpected_error_not_laundered_as_engine_absent(self):
         with self.assertRaisesRegex(mod.Refusal, 'RESTART_DID_NOT_REFUSE'):
             self.simulate(broken='foreign_failure')
+
+    def test_old_engine_first_restart_is_refused(self):
+        with self.assertRaisesRegex(mod.Refusal, 'RESTART_DID_NOT_REFUSE_STOPPED'):
+            self.simulate(broken='old_engine_restart')
+
+    def test_foreign_diagnostic_with_same_rc_refused(self):
+        with self.assertRaisesRegex(mod.Refusal, 'RESTART_DID_NOT_REFUSE_STOPPED'):
+            self.simulate(broken='foreign_69')
+
+    def test_stopped_restart_gate_remains_before_legacy_dispatch(self):
+        source = (HERE.parent / 'src/opnsense/scripts/OPNsense/Zapret/zapret_service.sh').read_text()
+        anchor = ('# Legacy compatibility reconfigure may only replace a\n'
+                  '                # verified RUNNING owner for an explicit Restart.')
+        self.assertEqual(source.count(anchor), 1)
+        guard = source[source.index(anchor):].split(';;', 1)[0]
+        self.assertIn('if [ "${1:-}" = restart ]; then\n'
+                      '                    shared_apply_status_service >/dev/null 2>&1 || return 69\n'
+                      '                fi', guard)
 
     def test_config_mutation_refused(self):
         changed = dict(self.baseline, config_sha256='b' * 64)

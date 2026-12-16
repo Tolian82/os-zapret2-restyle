@@ -279,9 +279,19 @@ def install(clean):
          "S04C_INSTALLED_READER_SOURCE_BYTES_DIFFER")
 
 
-def upstream():
+def upstream(*, inventory_cache=False):
     g03 = load("s04c_g03", "stage2-opnsense-g03-first-install.py")
-    result = g03.dispatch_and_poll()
+    if inventory_cache:
+        # Only release-list metadata, before the one genuine setup request.
+        # Preserve early-start's separate explicit cache admission and S05a's
+        # prior empty-cache negative witness; never retry a failed setup.
+        protected = load("s04c_stable", "stage5-native-protected-update.py")
+        protected.seed_qualified_stable_tag_for_disposable_guest(g03, inventory=True)
+    try:
+        result = g03.dispatch_and_poll()
+    except (g03.Refusal, OSError, subprocess.TimeoutExpired):
+        g03.bounded_disposable_failure_evidence()
+        raise
     need(result["installed"] == "1" and result["service"] == "stopped" and
          result["version"] == "v1.0.7" and ENGINE.is_file() and
          not ENGINE.is_symlink(), "S04C_REAL_UPSTREAM_NOT_READY")
@@ -344,7 +354,7 @@ def cold():
     rows.append(witness("plugin-no-engine", {"plugin": "installed",
                 "engine": "absent", "config": "initialized",
                 "manifest": "missing", "classification": "ENGINE_NOT_INSTALLED"}))
-    upstream()
+    upstream(inventory_cache=True)
     drop_config()
     rows.append(witness("engine-no-config", {"plugin": "installed",
                 "engine": "valid", "config": "absent", "manifest": "missing",
@@ -355,7 +365,7 @@ def cold():
 def hot():
     clean = load("s04c_hot_clean", "stage2-opnsense-real-native-clean-install.py")
     install(clean)
-    upstream()
+    upstream(inventory_cache=True)
     g04 = load("s04c_g04", "stage2-opnsense-g04-native-runtime.py")
     node = g04.model()
     traffic = node.findtext("strategy/trafficargs") or ""
@@ -391,6 +401,37 @@ def main(argv):
                      node.func.attr in unsafe
                      for node in ast.walk(tree)),
              "S04C_TEST_RUNNER_UNSAFE")
+        from types import SimpleNamespace
+        from unittest.mock import patch, Mock
+        events = []
+        g03 = SimpleNamespace(Refusal=Refusal,
+                              dispatch_and_poll=lambda: (events.append("setup") or
+                                  {"installed": "1", "service": "stopped", "version": "v1.0.7"}),
+                              bounded_disposable_failure_evidence=Mock())
+        def seed(module, *, inventory):
+            need(module is g03 and inventory is True, "S04C_STABLE_CACHE_SCOPE_CHANGED")
+            events.append("cache")
+        cache = SimpleNamespace(seed_qualified_stable_tag_for_disposable_guest=seed)
+        engine = SimpleNamespace(is_file=lambda: True, is_symlink=lambda: False)
+        with patch(__name__ + ".load", side_effect=lambda name, filename:
+                   g03 if filename == "stage2-opnsense-g03-first-install.py" else cache), \
+             patch(__name__ + ".ENGINE", engine):
+            upstream(inventory_cache=True)
+            need(events == ["cache", "setup"], "S04C_CACHE_SETUP_ORDER_CHANGED")
+            events.clear()
+            upstream()
+            need(events == ["setup"], "S04C_EARLY_START_CACHE_RESEEDED")
+            events.clear()
+            def refused_seed(*args, **kwargs):
+                raise Refusal("test-cache-refusal")
+            cache.seed_qualified_stable_tag_for_disposable_guest = refused_seed
+            try:
+                upstream(inventory_cache=True)
+            except Refusal:
+                need(not events, "S04C_SETUP_AFTER_CACHE_REFUSAL")
+            else:
+                raise AssertionError("cache refusal accepted")
+        print("PASS_S04C_CACHE_SETUP_ORDER=3/3")
         print("PASS_S04C_SOURCE_GATE")
         return 0
     if len(argv) != 1 or argv[0] not in ("cold", "hot"):

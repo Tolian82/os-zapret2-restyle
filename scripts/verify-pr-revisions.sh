@@ -69,6 +69,37 @@ if git cat-file -e "$DOCS_121_SUBJECT^{commit}" 2>/dev/null &&
    [[ "$(git diff --name-only "$DOCS_121_PARENT" "$DOCS_121_SUBJECT")" == "$(printf '%s\n' docs/PROJECT_STATE.md docs/ROADMAP.md docs/START_HERE.md docs/VOICE_CODE_COMPLETION_GATE.md docs/history/current/v0.5.x.md docs/releases/v0.5.2.md)" ]]; then
   immutable_121_docs_subject=1
 fi
+# Immutable subjects from the already-pushed S14 Source checkpoints in
+# Draft PR #1376. GH-014 forbids rewriting these four exact objects.
+# Only their historical subject prefix is excepted; every revision/marker
+# check below still runs. SHA, direct parent, tree, subject and unchanged
+# candidate must agree; a later commit with the same subject is invalid.
+immutable_s14_subject() {
+  local parent tree subject
+  case "$1" in
+    3eae25d43a090ca0832ad28ea4b4f25e0b41ed89)
+      parent=64a732ddafe78280b769e4d18a70824390be13d2
+      tree=4acb10a64a516dcbdd3dcc5b62209e407cc3e7da
+      subject='S14: prepare private joined Found D20 readback without Config authority' ;;
+    f97e1d56cdaafdeb9f35d7d0e1bd272aaa8ae2e7)
+      parent=3eae25d43a090ca0832ad28ea4b4f25e0b41ed89
+      tree=dec1544228b3aadf3fa2f9ec68382716e5552cb1
+      subject='S14: join RUNNING Found Apply, recovery and original Config commit' ;;
+    515ad5e22621db06c98da151ad66d30c30859e55)
+      parent=f97e1d56cdaafdeb9f35d7d0e1bd272aaa8ae2e7
+      tree=8f06a2b574969dfdec37022aeae25491e81bf12c
+      subject='S14 Source: restore extracted abort helper and portable jq fixture' ;;
+    acabc9f765917b464b7f7e97d496750c775edbd3)
+      parent=515ad5e22621db06c98da151ad66d30c30859e55
+      tree=753c9f6fa001c197be90fb8f23c88c33b3126678
+      subject='S14 Source: include original activation dependencies in runtime fixtures' ;;
+    *) return 1 ;;
+  esac
+  [[ "$2" == "$subject" && "$3" == "v0.6.5_246" ]] &&
+    [[ "$(git show -s --format=%P "$1")" == "$parent" ]] &&
+    [[ "$(git rev-parse "$1^{tree}")" == "$tree" ]] &&
+    [[ "$(identity_at "$parent")" == "v0.6.5_246" ]]
+}
 expected="$(identity_at "$HEAD_SHA")"
 if [[ "$PR_TITLE" != "$expected: "* ]]; then
   echo "Invalid PR title: $PR_TITLE; required $expected: ..." >&2; exit 1
@@ -94,7 +125,7 @@ while IFS= read -r commit; do
   fi
   actual="$(git show -s --format=%s "$commit")"
   candidate="$(identity_at "$commit")"
-  if [[ "$actual" != "$candidate: "* ]]; then
+  if [[ "$actual" != "$candidate: "* ]] && ! immutable_s14_subject "$commit" "$actual" "$candidate"; then
     echo "Invalid commit $commit: $actual; expected $candidate: ..." >&2; exit 1
   fi
   # Existing immutable branch commits retain their own subject/candidate.

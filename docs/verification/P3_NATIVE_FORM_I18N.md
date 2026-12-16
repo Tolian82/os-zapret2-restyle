@@ -2,6 +2,8 @@
 
 **Version:** `v0.6.4_16`, source-only candidate. **Feature:** [#936](https://github.com/Tolian82/os-zapret2-restyle/issues/936). This records the *observable rendering contract*, not physical owner GUI A12–A16 acceptance.
 
+**Current mandatory operating rules:** [GitHub Chromium launch/triage](../GITHUB_PUBLICATION.md#chromium-ci-operational-route) and [test/evidence preflight](../TESTING_RULES.md#chromium-evidence-preflight). The dated sections below preserve historical evidence, not independent current timeout or runner policy.
+
 ## Upstream template and locale evidence
 
 Read directly from [OPNsense core `stable/26.7` `base_form.volt`](https://github.com/opnsense/core/blob/stable/26.7/src/opnsense/mvc/app/views/layout_partials/base_form.volt) and [`form_input_tr.volt`](https://github.com/opnsense/core/blob/stable/26.7/src/opnsense/mvc/app/views/layout_partials/form_input_tr.volt):

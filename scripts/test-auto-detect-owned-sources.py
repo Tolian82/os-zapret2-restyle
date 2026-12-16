@@ -138,6 +138,39 @@ class OwnedSourceTests(unittest.TestCase):
             os.close(fd)
         self.assertTrue(self.read()['auto_owned_complete'])
 
+    def test_detached_owned_observation_never_creates_or_replaces_lock(self):
+        from auto_detect_owned_sources import observe_owned_readonly
+        self.assertIsNone(observe_owned_readonly(self.root, self.lock, owner_uid=self.uid))
+        self.assertFalse(self.lock.exists())
+        with exclusive_destination_lock(self.lock, self.uid):
+            with self.assertRaisesRegex(DestinationRefused, 'gui_writer_busy'):
+                observe_owned_readonly(self.root, self.lock, owner_uid=self.uid)
+        self.assertIsNone(observe_owned_readonly(self.root, self.lock, owner_uid=self.uid))
+        self.lock.unlink()
+        self.init()
+        with self.assertRaises(FileNotFoundError):
+            observe_owned_readonly(self.root, self.lock, owner_uid=self.uid)
+        self.assertFalse(self.lock.exists())
+        self.lock.touch(mode=0o600)
+        (self.root/'user.txt').write_text('known.example\n')
+        def image():
+            return {p.name: (p.read_bytes(), p.stat().st_ino, p.stat().st_mtime_ns,
+                             p.stat().st_ctime_ns, p.stat().st_mode)
+                    for p in (self.lock, *self.root.iterdir())}
+        before = image()
+        self.assertEqual(observe_owned_readonly(self.root, self.lock, owner_uid=self.uid),
+                         {'youtube': b'', 'user': b'known.example\n'})
+        self.assertEqual(image(), before)
+        with exclusive_destination_lock(self.lock, self.uid):
+            with self.assertRaisesRegex(DestinationRefused, 'gui_writer_busy'):
+                observe_owned_readonly(self.root, self.lock, owner_uid=self.uid)
+        self.assertEqual(image(), before)
+        self.lock.unlink()
+        self.lock.symlink_to(self.final)
+        with self.assertRaises((OSError, DestinationRefused)):
+            observe_owned_readonly(self.root, self.lock, owner_uid=self.uid)
+        self.assertTrue(self.lock.is_symlink())
+
     def test_first_clean_auto_baseline_creates_only_missing_final(self):
         # Portable reproduction of the native first Config+GUI locked
         # bootstrap; never touch the production AUTO_HOSTLIST path.

@@ -480,10 +480,35 @@ class OriginalConfigV2Tests(unittest.TestCase):
         self.assertEqual(len(before), len(after))
         location.write_bytes(before)
         location.chmod(0o600)
+        # Separate the saved preimage from the current filesystem clock.
+        os.utime(location, ns=(1_600_000_000_000_000_000,) * 2)
         old_stat = location.stat()
+        original_fsync = os.fsync
         original_target = mod._target
         touched = []
 
+        def collided_fsync(fd):
+            # A real same-size/mtime collision must exist BEFORE the writer
+            # fsyncs and pins the staged inode, not after its fstat.
+            for target in self.lists.glob(".auto-detect-*.tmp"):
+                if os.path.samestat(os.fstat(fd), target.stat()):
+                    os.utime(fd, ns=(old_stat.st_atime_ns, old_stat.st_mtime_ns))
+                    touched.append(target.name)
+            return original_fsync(fd)
+
+        with patch.object(mod.os, "fsync", side_effect=collided_fsync):
+            with self.assertRaisesRegex(
+                    mod.DestinationRefused, "native_list_reload_signature_unchanged"):
+                mod._replace(location, before, after, os.geteuid())
+        self.assertEqual(location.read_bytes(), before)
+        self.assertEqual(mod._target_identity(location.stat()),
+                         mod._target_identity(old_stat))
+        self.assertEqual(len(touched), 1)
+        self.assertEqual(list(self.lists.glob(".auto-detect-*.tmp")), [])
+        touched.clear()
+
+        # Keep the older after-fsync injection as a distinct negative case:
+        # modifying the pinned inode is refused even before reload policy.
         def collided_stage(target, uid, **kwargs):
             if target.parent == self.lists and target.name.startswith(".auto-detect-"):
                 os.utime(target, ns=(old_stat.st_atime_ns, old_stat.st_mtime_ns))
@@ -492,11 +517,12 @@ class OriginalConfigV2Tests(unittest.TestCase):
 
         with patch.object(mod, "_target", side_effect=collided_stage):
             with self.assertRaisesRegex(
-                    mod.DestinationRefused, "native_list_reload_signature_unchanged"):
+                    mod.DestinationRefused, "original_staged_temp_changed"):
                 mod._replace(location, before, after, os.geteuid())
         self.assertEqual(location.read_bytes(), before)
-        self.assertEqual(location.stat().st_ino, old_stat.st_ino)
-        self.assertTrue(touched)
+        self.assertEqual(mod._target_identity(location.stat()),
+                         mod._target_identity(old_stat))
+        self.assertEqual(len(touched), 1)
         self.assertEqual([p.name for p in self.lists.iterdir()
                           if p.name.startswith(".auto-detect-")], [])
         self.assertFalse(mod._native_list_modification_visible(

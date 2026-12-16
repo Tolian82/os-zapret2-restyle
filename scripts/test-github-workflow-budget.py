@@ -2,6 +2,12 @@
 """Hard PR/VM fan-out budget: offline, zero-network GitHub policy regression."""
 from pathlib import Path
 import re
+import hashlib
+import json
+import os
+import subprocess
+import sys
+import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -37,6 +43,91 @@ def normalize_revision(contents):
 
 
 class BudgetContracts(unittest.TestCase):
+    def test_pr_signed_curl_cache_producer_and_consumers(self):
+        """Only the existing central successful native build saves PR cache."""
+        workflows = ROOT / '.github/workflows'
+        trusted = "github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository"
+        key = "signed-private-curl-v2-${{ hashFiles('compatibility.json') }}"
+        def extract(path, name):
+            body = (workflows / path).read_text()
+            match = re.search(r'(?ms)^  ' + re.escape(name) + r':\n.*?(?=^  [A-Za-z0-9_-]+:\n|\Z)', body)
+            self.assertIsNotNone(match, (path, name))
+            return match.group(0)
+        central = extract('ci.yml', 'package')
+        targets = {'g03-native-disposable-first-install.yml': ['native-g03'], 'g06-native-fault-rollback.yml': ['native-g06-fault'], 'g06-native-shared-voice.yml': ['native-g06'], 'g08-native-prestart-lab.yml': ['native-g08'], 'g09-native-stage60.yml': ['native-g09'], 'native-owner79-bootstrap.yml': ['native'], 'owner-p0-protected-rescue.yml': ['native'], 'p5b2b-native-preview.yml': ['native'], 'p5c-native-preview.yml': ['native'], 's10-retired-auto-found-native.yml': ['native'], 'stage2-real-native-force-reinstall.yml': ['same-version-reinstall'], 'stage5-native-browser-wan.yml': ['genuine-installed-browser-wan'], 'stage5-native-cross-clean-running.yml': ['build-and-verify-clean-install'], 'stage5-native-running-voice.yml': ['one-native-sha-live-voice'], 'tz6v4-schema3-native-lifecycle.yml': ['native', 'native-stopped-list'], 'tz6v5-s04c-native-inventory.yml': ['cold', 'hot'], 'tz6v5-s05c1-plain-fd9-native.yml': ['hot', 'cold'],
+                   'protected-native-pkg-update.yml': ['native'],
+                   'stage2-native-production-build.yml': ['official-native-product-build'],
+                   'tz6v5-s05b2a-native-real-exit.yml': ['original_late_exit'],
+                   'tz6v5-s03e3j-auto-stage20-sample.yml': ['native'],
+                   'stage2-real-held-fd9-native-pkg.yml': ['real-held-fd9'],
+                   'stage2-real-firmware-unlock-bypass.yml': ['native-configd-unlock'],
+                   'g05-native-disposable-wan-only.yml': ['native-g05'],
+                   'g04-native-disposable-config-init.yml': ['native-g04']}
+        for path, names in targets.items():
+            for name in names:
+                with self.subTest(path=path, job=name):
+                    body = extract(path, name)
+                    self.assertIn(trusted, body)
+                    self.assertIn('actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25', body)
+                    self.assertIn('key: ' + key, body)
+                    self.assertIn('export ZAPRET2_CURL_CI_CACHE=1', body)
+                    self.assertLess(body.index('actions/cache/restore@'), body.index('vmactions/opnsense-vm@'))
+                    self.assertNotIn('restore-keys:', body)
+                    # No new PR cache publishers on native consumer lanes.
+                    if path != 'tz6v4-schema3-native-lifecycle.yml':
+                        self.assertNotIn('actions/cache/save@', body)
+        self.assertIn('curl_cache_pinned', central)
+        self.assertIn(trusted, central)
+        self.assertIn('actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25', central)
+        self.assertIn('key: ' + key, central)
+        self.assertIn('export ZAPRET2_CURL_CI_CACHE=1', central)
+        self.assertIn('copyback: true', central)
+        self.assertIn('actions/cache/save@caa296126883cff596d87d8935842f9db880ef25', central)
+        self.assertNotIn('restore-keys:', central)
+        self.assertLess(central.index('Verify real native package hook bodies'), central.index('Verify qualified signed curl archive before PR cache save'))
+        self.assertLess(central.index('Verify qualified signed curl archive before PR cache save'), central.index('actions/cache/save@'))
+        self.assertIn("steps.curl-cache.outputs.cache-hit != 'true'", central)
+        self.assertNotIn('always()', central)
+        self.assertNotIn('continue-on-error:', central)
+
+    def test_pr_signed_curl_cache_save_checks_actual_archive_and_build_receipt(self):
+        workflow = (ROOT / '.github/workflows/ci.yml').read_text()
+        match = re.search(r"(?ms)^      - name: Verify qualified signed curl archive before PR cache save\n.*?^          python3 - <<'PY'\n(.*?)^          PY\n", workflow)
+        self.assertIsNotNone(match)
+        import textwrap
+        validator = textwrap.dedent(match.group(1))
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            payload = b'fixture archive'
+            sha = hashlib.sha256(payload).hexdigest()
+            lock = {"selection":"pinned", "source_pkg_sha256":sha, "elf_sha256":"a"*64,
+                    "chrome_profile":"chrome152", "version":"2.3.2", "abi":"FreeBSD:15:amd64"}
+            (base / 'compatibility.json').write_text(json.dumps({'private_curl_impersonate':lock}))
+            (base / 'dist').mkdir()
+            receipt = {"status":"PASS_OFFICIAL_NATIVE_BUILD_SOURCE_ONLY", "project_sha":"b"*40,
+                       "private_release_source_lock_verified":True, "private_signed_source_sha256":sha,
+                       "private_elf_sha256":lock['elf_sha256'], "private_chrome_profile":lock['chrome_profile'],
+                       "private_source_version":lock['version'], "target_abi":lock['abi']}
+            rp = base / 'dist/native-build-evidence.json'
+            rp.write_text(json.dumps(receipt))
+            cache = base / '.ci-private-curl-cache/All'
+            cache.mkdir(parents=True)
+            archive = cache / 'curl-impersonate-2.3.2.pkg'
+            archive.write_bytes(payload)
+            env = dict(os.environ, EXPECTED_HEAD='b'*40)
+            def run(ok):
+                out = subprocess.run([sys.executable, '-c', validator], cwd=td, env=env,
+                                     capture_output=True, text=True, timeout=5)
+                self.assertEqual(out.returncode == 0, ok, out.stdout+out.stderr)
+            run(True)
+            archive.write_bytes(b'changed'); run(False)
+            archive.write_bytes(payload)
+            (cache / 'extra').write_bytes(b'extra'); run(False); (cache / 'extra').unlink()
+            (cache / 'alias').symlink_to(archive); run(False); (cache / 'alias').unlink()
+            receipt['project_sha'] = 'c'*40; rp.write_text(json.dumps(receipt)); run(False)
+            receipt['project_sha'] = 'b'*40; receipt['private_release_source_lock_verified'] = False
+            rp.write_text(json.dumps(receipt)); run(False)
+
     def test_docs_only_pr_and_main_skip_external_stage0_inventory(self):
         workflow = (ROOT / '.github/workflows/ci.yml').read_text(encoding='utf-8')
         match = re.search(r'(?ms)^  stage0-source-audit:\n(.*?)(?=^  [a-z][\w-]+:\n|\Z)', workflow)
@@ -181,6 +272,26 @@ class BudgetContracts(unittest.TestCase):
         self.assertIn('scripts/native-opnsense-package\\.py$',
                       (ROOT / '.github/workflows/ci.yml').read_text())
 
+    def test_frozen_native_cutover_witnesses_are_exact_manual_replays(self):
+        historical = {
+            'stage2-opnsense-native-provider-preflight.yml':
+                '1578b1383386d7c79e217c791c0c3d7ce2d7d0fa',
+            'stage2-opnsense-native-private-source.yml':
+                'f4cad48989a5f04bc9935b38ae15ead205bddda7',
+        }
+        for name, sha in historical.items():
+            body = (ROOT / '.github/workflows' / name).read_text()
+            self.assertIn('  workflow_dispatch:', body, name)
+            self.assertNotIn('  pull_request:', body, name)
+            self.assertIn('HISTORICAL_PROJECT_SHA: ' + sha, body, name)
+            self.assertIn('ref: ${{ env.HISTORICAL_PROJECT_SHA }}', body, name)
+            self.assertIn('ZAPRET2_STAGE0_PROJECT_SHA="${{ env.HISTORICAL_PROJECT_SHA }}"', body, name)
+        current = (ROOT / '.github/workflows/ci.yml').read_text()
+        for module in ('stage2-opnsense-native-provider-preflight',
+                       'stage2-opnsense-native-private-source'):
+            self.assertIn('scripts/' + module + r'\.py$', current)
+        self.assertIn('sh scripts/build-pkg.sh', current)
+
     def test_lab_fixture_change_only_uses_scoped_lab_ci_not_both_stage5_s3(self):
         # GH-069: a changed mock-backed Lab e2e fixture belongs to the fast
         # corrective matrix, NOT two unrelated S3 guests that fetch the
@@ -305,6 +416,59 @@ class BudgetContracts(unittest.TestCase):
         self.assertIn("FORM + 'models/OPNsense/Zapret/Zapret.xml'", scope)
         self.assertIn('full_matrix = True', scope)
         self.assertIn("path.startswith('docs/')", scope)
+
+    def test_journey_parallel_partition_and_fail_closed_aggregate(self):
+        import ast
+        import os
+        import subprocess
+        ci = (ROOT / '.github/workflows/ci.yml').read_text(encoding='utf-8')
+        jobs = {}
+        for name in ('journey-core', 'journey-p2e', 'journey-producer', 'journey-owner', 'journey'):
+            match = re.search(rf'(?ms)^  {name}:\n(.*?)(?=^  [a-z][\w-]+:\n|\Z)', ci)
+            self.assertIsNotNone(match, name)
+            jobs[name] = match.group(1)
+            self.assertIn('timeout-minutes: 5', jobs[name])
+            if name != 'journey':
+                self.assertIn('needs: changes', jobs[name])
+        self.assertIn("shard: ['0/3', '1/3', '2/3']", jobs['journey-p2e'])
+        self.assertIn('fail-fast: false', jobs['journey-p2e'])
+        self.assertIn('max-parallel: 3', jobs['journey-p2e'])
+        self.assertIn('--ci-shard', jobs['journey-p2e'])
+        self.assertIn("needs.changes.outputs.owner_flow == 'true'", jobs['journey-owner'])
+        self.assertIn('always() && needs.changes.result', jobs['journey'])
+        self.assertIn('needs: [changes, journey-core, journey-p2e, journey-producer, journey-owner]', jobs['journey'])
+        source = (ROOT / 'scripts/test-p2e-original-shared-build.py').read_text(encoding='utf-8')
+        tree = ast.parse(source)
+        function = next(x for x in tree.body if isinstance(x, ast.FunctionDef) and x.name == 'ci_shard_names')
+        klass = next(x for x in tree.body if isinstance(x, ast.ClassDef) and x.name == 'OriginalSharedGeneration')
+        names = [x.name for x in klass.body if isinstance(x, ast.FunctionDef) and x.name.startswith('test_')]
+        scope = {}
+        exec(compile(ast.Module(body=[function], type_ignores=[]), '<partition>', 'exec'), scope)
+        partition = scope['ci_shard_names']
+        groups = [partition(names, f'{i}/3') for i in range(3)]
+        self.assertEqual(sorted(sum(groups, [])), sorted(names))
+        self.assertEqual(len(set(sum(groups, []))), len(names))
+        self.assertLessEqual(max(map(len, groups)) - min(map(len, groups)), 1)
+        self.assertEqual(groups, [partition(list(reversed(names)), f'{i}/3') for i in range(3)])
+        for bad in ('', '3/3', '0/2', '00/3', 'native'):
+            with self.assertRaises(ValueError):
+                partition(names, bad)
+        guard = jobs['journey'].split('        run: |\n', 1)[1]
+        guard = '\n'.join(line[10:] for line in guard.splitlines() if line.strip())
+        for field in ('CORE', 'P2E', 'PRODUCER'):
+            self.assertIn('test "$' + field + '" = success', guard)
+        for owner_scope, expected in (('true', 'success'), ('false', 'skipped')):
+            good = dict(CORE='success', P2E='success', PRODUCER='success', OWNER_SCOPE=owner_scope, OWNER=expected)
+            self.assertEqual(subprocess.run(['sh', '-c', guard], env={**os.environ, **good}).returncode, 0)
+            for field in ('CORE', 'P2E', 'PRODUCER', 'OWNER'):
+                for bad in ('failure', 'cancelled', 'skipped', 'success', ''):
+                    if bad == good[field]:
+                        continue
+                    env = {**os.environ, **good, field: bad}
+                    self.assertNotEqual(subprocess.run(['sh', '-c', guard], env=env).returncode, 0)
+        self.assertNotEqual(subprocess.run(['sh', '-c', guard],
+            env={**os.environ, 'CORE':'success', 'P2E':'success', 'PRODUCER':'success',
+                 'OWNER_SCOPE':'unknown', 'OWNER':'skipped'}).returncode, 0)
 
     def test_new_changing_path_router_is_fail_closed_and_offline(self):
         import importlib.util

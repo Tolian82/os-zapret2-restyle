@@ -149,7 +149,7 @@ def cold():
     s04.need(not s04.ENGINE.exists(), "S05C1_NOT_PLUGIN_ONLY")
     rows = [verify_plain("fresh-installed", "zapret is not running", 1)]
     rows.append(verify_plain("repeat-installed", "zapret is not running", 1))
-    s04.upstream()
+    s04.upstream(inventory_cache=True)
     s04.drop_config()
     rows.append(verify_plain("engine-no-config", "zapret is not running", 1))
     return rows
@@ -158,7 +158,7 @@ def cold():
 def hot():
     clean = s04.load("s05c1_clean_hot", "stage2-opnsense-real-native-clean-install.py")
     s04.install(clean)
-    s04.upstream()
+    s04.upstream(inventory_cache=True)
     g04 = s04.load("s05c1_g04", "stage2-opnsense-g04-native-runtime.py")
     node = g04.model()
     traffic = node.findtext("strategy/trafficargs") or ""
@@ -175,12 +175,48 @@ def hot():
     return rows
 
 
+def setup_order_self_test():
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    events = []
+    model = SimpleNamespace(findtext=lambda name:
+        "--new" if name == "strategy/trafficargs" else "\n".join(["fixture.example"] * 10))
+    g04 = SimpleNamespace(model=lambda: model,
+        authenticated_first_apply=lambda *args: events.append("apply"))
+    def load_fixture(name, filename):
+        return g04 if filename == "stage2-opnsense-g04-native-runtime.py" else object()
+    def setup(*, inventory_cache=False):
+        s04.need(inventory_cache is True, "S05C1_MISSING_QUALIFIED_SETUP_METADATA")
+        events.append("setup")
+    def status_fixture(label, *args, **kwargs):
+        events.append(label)
+        return {"case": label}
+    with patch.object(s04, "load", side_effect=load_fixture), \
+         patch.object(s04, "install", side_effect=lambda *args: events.append("install")), \
+         patch.object(s04, "upstream", side_effect=setup), \
+         patch.object(s04, "ENGINE", SimpleNamespace(exists=lambda: False)), \
+         patch.object(s04, "drop_config", side_effect=lambda: events.append("drop")), \
+         patch.object(s04, "corrupt_config", side_effect=lambda: events.append("corrupt")), \
+         patch.object(s04, "foreign_rule", side_effect=lambda: events.append("foreign")), \
+         patch(__name__ + ".verify_plain", side_effect=status_fixture):
+        cold()
+        s04.need(events == ["install", "fresh-installed", "repeat-installed", "setup", "drop",
+                           "engine-no-config"], "S05C1_COLD_SETUP_ORDER_CHANGED")
+        events.clear()
+        hot()
+        s04.need(events == ["install", "setup", "apply", "common-running", "common-running-busy",
+                           "corrupt", "foreign", "foreign-ipfw"], "S05C1_HOT_SETUP_ORDER_CHANGED")
+    print("PASS_S05C1_QUALIFIED_SETUP_ORDER")
+
+
 def main(argv):
     if argv == ["--self-test"]:
         ast.parse(Path(__file__).read_text())
         s04.need("fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)" in Path(__file__).read_text()
                  and "s04.snapshot()" in Path(__file__).read_text(),
                  "S05C1_SOURCE_MISSING_REAL_FD9_AND_PHYSICAL_SNAPSHOT")
+        setup_order_self_test()
         print("S05C1_SOURCE_GATE=PASS")
         return 0
     if argv not in (["cold"], ["hot"]):

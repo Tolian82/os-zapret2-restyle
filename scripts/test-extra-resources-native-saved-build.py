@@ -2,6 +2,7 @@
 """Regression: Remove builds a SAVED, UNCHANGED candidate in the GUI pipeline."""
 from pathlib import Path
 import subprocess
+import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src/opnsense/scripts/OPNsense/Zapret"
@@ -109,6 +110,81 @@ require('extra-resources-native-trial)' in service and
         'extra_resources_block_pending_start_service || return 69' in service and
         "def start_trial_native_common_apply" in worker,
         "trial is not bound to existing inherited FD9 or ordinary startup gate")
+# Execute the actual private saved builder's selection and final readback.
+# Only the fixed installed PHP executable is substituted; all other native
+# seams are bounded fixture callbacks, not a second compiler.
+with tempfile.TemporaryDirectory() as temporary:
+    work = Path(temporary)
+    php = work / "php"
+    php.write_text('#!/bin/sh\n[ "$2" = saved-unchanged ] || exit 69\nprintf "prepared-id=%s\\n" "$NEW"\n')
+    php.chmod(0o700)
+    body = "extra_resources_native_build_saved_service()" + gate
+    body = body.replace("/usr/local/bin/php", str(php))
+    script = work / "build.sh"
+    script.write_text(body + r'''
+OLD=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+NEW=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+HASH=cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
+export NEW
+EXTRA_RESOURCES_SETUP_LOCK_OWNER=1
+EXTRA_RESOURCES_NATIVE_REMOVE_TRIAL=1
+PYTHON_RUNTIME=context
+context() {
+    [ "$2" = remove-trial-context ] || return 69
+    [ "${BAD_CONTEXT:-0}" = 0 ] || return 69
+    printf 'remove-trial-owner %s strategies %s\n' "$OLD" "$HASH"
+}
+preflight_shared_apply_journal() {
+    printf 'gate:%s\n' "$1" >> "$LOG"
+    case "$ROUTE:$1" in
+        ordinary:common-apply|list:common-bound-list-stopped-stage|auto:common-bound-stopped-stage) return 0 ;;
+        auto:common-bound-start) echo bound-start=stopped ;;
+        auto:common-bound-saved-start-build) echo bound-saved-start-build=qualified ;;
+        auto:common-bound-saved-start-sealed) echo bound-saved-start-sealed=qualified ;;
+        *) return 69 ;;
+    esac
+}
+shared_apply_prepare_service() {
+    printf 'prepare:%s:%s\n' "$1" "${2:-}" >> "$LOG"
+    [ "${BAD_BUILD:-0}" = 0 ] || { echo preflight-rejected=runtime-build; return 0; }
+}
+shared_apply_bundle_service() { [ "$1:$2" = "verify:$NEW" ]; }
+shared_apply_native_config() { [ "$1:$2:$3" = "preflight:$NEW:strategies" ] && echo '{}'; }
+shared_apply_json_field() {
+    cat >/dev/null
+    case "$1" in
+        *'.changes'*|*'.fields'*) echo 0 ;;
+        *'.enabled'*) echo 1 ;;
+        *'.base'*) echo "$HASH" ;;
+        *'.candidate'*) [ "${DRIFT:-0}" = 0 ] && echo "$HASH" || echo different ;;
+        *) return 69 ;;
+    esac
+}
+extra_resources_native_build_saved_service
+''')
+    import os
+    for route, expected_arg in (("ordinary", ""), ("list", "bound-list-stopped"), ("auto", "")):
+        for bad in ("none", "context", "build", "drift"):
+            log = work / "log"
+            log.write_text("")
+            environment = dict(os.environ, ROUTE=route, LOG=str(log),
+                               BAD_CONTEXT="1" if bad == "context" else "0",
+                               BAD_BUILD="1" if bad == "build" else "0",
+                               DRIFT="1" if bad == "drift" else "0")
+            reply = subprocess.run(["sh", str(script)], env=environment,
+                                   capture_output=True, text=True)
+            require(reply.returncode == (0 if bad == "none" else 69),
+                    "saved build route/refusal: " + route + "/" + bad + ": " + reply.stderr)
+            if bad == "none":
+                require(reply.stdout == "prepared-id=" + "b"*32 + "\n",
+                        "missing exact detached receipt")
+                require(log.read_text().splitlines().count("prepare:" + "b"*32 + ":" + expected_arg) == 1,
+                        "wrong compiler route or duplicate")
+            else:
+                require(reply.stdout == "", "refused build returned a receipt")
+            if bad == "context":
+                require(not log.read_text(), "unqualified resource context reached compiler")
+print("PASS: private bound Remove saved build route and fail-closed readback")
 for cmd in (["php", "-l", str(SRC / "shared_apply_request.php")],
             ["sh", "-n", str(SRC / "zapret_service.sh")],
             ["php", str(ROOT / "scripts/test-shared-apply-request.php")]):

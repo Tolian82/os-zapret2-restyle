@@ -22,6 +22,52 @@ def check(condition: bool, message: str) -> None:
     if not condition:
         raise AssertionError(message)
 
+def test_apply_failure_notification(view: str, strategies_view: str) -> None:
+    node = shutil.which("node")
+    check(node is not None, "Node required for actual Apply diagnostic renderer")
+    for page, source in (("voice", view), ("strategies", strategies_view)):
+        match = re.search(r"^( +)function localizeApplyFailure\(receipt, page, russian\) \{.*?^\1\}",
+                          source, re.MULTILINE | re.DOTALL)
+        check(match is not None, "Apply diagnostic formatter missing: " + page)
+        check(("localizeApplyFailure(reply, 'voice', isRussian)" if page == "voice" else
+               "localizeApplyFailure(data, 'strategies', isRussian)") in source,
+              "Apply diagnostic is not consumed by real handler: " + page)
+        script = match.group(0) + "\nconst page = " + repr(page) + ";\n" + r"""
+const id='a'.repeat(32), ref='original-shared-apply-journal:'+id+':'+ 'd'.repeat(64);
+for (const [stage,code,excerpt] of [
+    ['D16','ENGINE_START_NO_LIVE_PID','bind (DIVERT4): Address already in use'],
+    ['D16','ENGINE_START_STABILITY_UNVERIFIED',null],
+    ['D17','IPFW_ATTACH_FAILED','ipfw: getsockopt(IP_FW_XADD): Invalid argument']]) {
+    const d={schema:1,action:page==='voice'?'voice-apply':'apply',operation_id:id,code,stage,exit_status:70,
+      runtime_before:'UNKNOWN',runtime_after:'UNKNOWN',active_generation:null,verification:'uncertain',
+      stderr_excerpt:excerpt,log_ref:ref};
+    const receipt={result:'failed',applied:false,requires_review:true,lifecycle_result:d};
+    for (const ru of [true,false]) {
+        const out=localizeApplyFailure(receipt,page,ru);
+        if (!out || !out.includes(ref) || !out.includes(stage+' / '+code) ||
+            !out.includes(ru?'Диагностика:':'Diagnostic:') ||
+            (excerpt===null ? out.includes('stderr:') : !out.includes(excerpt))) throw Error('diagnostic lost');
+        for (const bad of [{...receipt,requires_review:false}, {...receipt,applied:true},
+            {...receipt,lifecycle_result:{...d,stderr_excerpt:'private.example'}},
+            {...receipt,lifecycle_result:{...d,runtime_after:'RUNNING'}},
+            {...receipt,lifecycle_result:{...d,log_ref:ref.replace(id,'b'.repeat(32))}}]) {
+            if (localizeApplyFailure(bad,page,ru)!==null) throw Error('forged diagnostic');
+        }
+        const restored={...receipt,lifecycle_result:{...d,runtime_before:'STOPPED',runtime_after:'STOPPED',verification:'verified'}};
+        const restoredText=localizeApplyFailure(restored,page,ru);
+        if (page==='strategies') {
+            if (!restoredText || !restoredText.includes(ref) || !restoredText.includes(ru?'служба остановлена':'service stopped')) throw Error('linked Saved Start diagnostic lost');
+            for (const bad of [{runtime_before:'UNKNOWN'},{runtime_after:'RUNNING'},{verification:'uncertain'}]) {
+                if (localizeApplyFailure({...restored,lifecycle_result:{...restored.lifecycle_result,...bad}},page,ru)!==null) throw Error('false restored diagnostic');
+            }
+        } else if (restoredText!==null) throw Error('foreign linked Saved Start diagnostic');
+        if (localizeApplyFailure(receipt,page==='voice'?'strategies':'voice',ru)!==null) throw Error('foreign page');
+    }
+}
+"""
+        subprocess.run([node, "-e", script], check=True, timeout=10)
+
+
 def main() -> None:
     model = ET.parse(MODEL).getroot()
     form = ET.parse(FORM).getroot()
@@ -29,6 +75,7 @@ def main() -> None:
     controller = CONTROLLER.read_text(encoding="utf-8")
     view = VIEW.read_text(encoding="utf-8")
     strategies_view = STRATEGIES_VIEW.read_text(encoding="utf-8")
+    test_apply_failure_notification(view, strategies_view)
     # Hide only the redundant third-column help content for Exclude IPSet.
     # Preserve the original native td and its striped background in RU/EN.
     check("row.addClass('zapret-exclude-ipset-inline-help-only')" in strategies_view and
@@ -243,14 +290,15 @@ if (!helpRu.includes('другие Lua-действия') ||
             "const enText=text;\n" + status_helper.group(0) + "\n"
             + """function eq(a,b){if(a!==b)throw Error(JSON.stringify([a,b]));}
 for(const [locale,words] of [
- [ruText,['частично','проверенным файлам','остались объекты IPFW']],
- [enText,['partially running','not verified','IPFW kernel objects remain']]
+ [ruText,['частично','проверенным файлам','остались объекты IPFW','согласованность сохранённых настроек и службы']],
+ [enText,['partially running','not verified','IPFW kernel objects remain','saved settings and runtime']]
 ]) {
   text=locale;
   const states=[
     ['interrupted','common-runtime-partial'],
     ['interrupted','common-runtime-unverified-release'],
-    ['foreign-or-modified-rules','common-stopped-with-kernel-objects']
+    ['foreign-or-modified-rules','common-stopped-with-kernel-objects'],
+    ['inspection-error','managed-learning-owner-pair-required']
   ];
   states.forEach(([state,condition],i) => {
     const description=localizeVoiceInspectionDetail(state,condition,false);
@@ -263,6 +311,10 @@ for(const [locale,words] of [
   eq(localizeVoiceInspectionDetail('interrupted','common-stopped-with-kernel-objects',false),'');
   eq(localizeVoiceInspectionDetail('foreign-or-modified-rules','common-runtime-partial',false),'');
   eq(localizeVoiceInspectionDetail('interrupted','untrusted PRIVATE CONFIG',false),'');
+  for(const state of ['ready','stopped','interrupted','foreign-or-modified-rules']) {
+    eq(localizeVoiceInspectionDetail(state,'managed-learning-owner-pair-required',false),'');
+  }
+  eq(localizeVoiceInspectionDetail('inspection-error','untrusted PRIVATE CONFIG',false),'');
   eq(localizeVoiceInspectionDetail('foreign-or-modified-rules','<img onerror=alert(1)>',false),'');
 }
 """
@@ -599,9 +651,21 @@ for(const [locale,words] of [
             match.group(1), re.DOTALL | re.MULTILINE,
         )
         check(failure_helper is not None, "Global Voice errors must remain visible")
+        multipart_helper = re.search(
+            r"    function voiceMultipart\(action\) \{.*?^    \}",
+            match.group(1), re.DOTALL | re.MULTILINE,
+        )
+        other_handlers = []
+        for control in ("voiceValidate", "voicePreviewDraft", "voiceApply"):
+            handler = re.search(
+                rf"    \$\('#{control}'\)\.on\('click', function \(\) \{{.*?^    \}}\);",
+                match.group(1), re.DOTALL | re.MULTILINE,
+            )
+            check(handler is not None, "Missing Voice handler: " + control)
+            other_handlers.append(handler.group(0))
         save_script = (
             "let click,calls,voiceMutationPending=false,"
-              "voiceApplyNeedsReview=false;\n"
+              "voiceApplyNeedsReview=false,voiceInspectionState=null,voiceListBaseline=null;const handlers={};\n"
             + "const text={loading:'loading',draftSaved:'saved',"
               "draftFailed:'failed',draftReview:'review'};\n"
             + "const button={disabled:false,prop(name,value){"
@@ -613,26 +677,44 @@ for(const [locale,words] of [
             + "const voiceSnapshot={value:'a'.repeat(64),val(value){"
               "if(value!==undefined)this.value=value;return this.value;}};\n"
             + "function $(item){if(item===button)return button;"
-              "if(item==='#voiceSaveDraft')return {on:(ev,fn)=>{click=fn;}};"
+              "if(/^#voice(Validate|PreviewDraft|SaveDraft|Apply)$/.test(item))return {on:(ev,fn)=>{handlers[item]=fn;if(item==='#voiceSaveDraft')click=fn;}};"
               "if(item==='#voiceValidationStatus')return display;"
               "throw Error('unexpected DOM target '+item);}\n"
-            + "$.ajax=()=>{calls={};return {done(fn){calls.done=fn;return this;},"
+            + "$.ajax=(request)=>{calls={request};return {done(fn){calls.done=fn;return this;},"
               "fail(fn){calls.fail=fn;return this;},"
               "always(fn){calls.always=fn;return this;}};};\n"
-            + "function getFormData(){return {};}"
+            + "const large='2001:db8:0:1:1234:5678:9abc:def0\\n'.repeat(3000);"
+              "function getFormData(){return {zapret:{sync:{snapshot:voiceSnapshot.val()},"
+              "voice:{telegram:{enabled:'0',args:'draft'}},hostlist:{telegramips:large}}};}"
+              "$.param=function(obj){const out=new URLSearchParams();"
+              "function walk(o,p){for(const [k,v] of Object.entries(o)){const n=p?p+'['+k+']':k;"
+              "if(v&&typeof v==='object')walk(v,n);else out.append(n,v);}}"
+              "walk(obj,'');return out.toString();};"
+
               "function handleFormValidation(){}"
               "function localizeVoiceErrors(x){return x;}\n"
             + "function reconcileVoiceServiceStatus(){"
               "button.disabled=voiceMutationPending||"
               "voiceApplyNeedsReview;}\n"
+            + (multipart_helper.group(0) if multipart_helper else "") + "\n"
             + failure_helper.group(0) + "\n"
-            + save_handler.group(0) + "\n"
+            + save_handler.group(0) + "\n" + "\n".join(other_handlers) + "\n"
             + "function check(ok,why){if(!ok)throw Error(why);}\n"
             + "function start(){voiceMutationPending=false;"
               "voiceApplyNeedsReview=false;button.disabled=false;"
               "click.call(button);check(voiceMutationPending&&button.disabled,"
               "'save did not lock Config');}\n"
-            + "start();calls.done({result:'failed',validations:{"
+            + "start();check(calls.request.data instanceof FormData,'Voice save not multipart');"
+              "check(calls.request.processData===false&&calls.request.contentType===false,'Voice multipart AJAX flags');"
+              "const manifest=JSON.parse(calls.request.data.get('voice_form_manifest'));"
+              "check(manifest.snapshot===voiceSnapshot.val()&&manifest.action==='saveDraft','Voice JSON baseline');"
+              "check(!calls.request.data.has('zapret[hostlist][telegramips]'),'Duplicate Voice large IPSET');"
+              "check(JSON.parse(calls.request.data.get('list_upload_manifest')).join() === 'telegramips','Voice upload manifest');"
+              "const saveBlob=calls.request.data.get('list_telegramips');"
+              "check(saveBlob.name==='list_telegramips.txt','Voice upload name');"
+              "saveBlob.text().then(x=>check(x===large,'Voice large IPSET bytes lost'));"
+              "check(!calls.request.data.has('zapret[sync][snapshot]'),'Duplicate Voice baseline');"
+            + "calls.done({result:'failed',validations:{"
               "'zapret.voice.telegram.args':'invalid'}});calls.always();"
               "check(!voiceApplyNeedsReview&&!button.disabled,"
               "'pre-write validation rejection locked the form');\n"
@@ -650,7 +732,23 @@ for(const [locale,words] of [
               "snapshot:'b'.repeat(64)});calls.always();"
               "check(!voiceApplyNeedsReview&&!button.disabled&&"
               "voiceSnapshot.val()==='b'.repeat(64),"
-              "'confirmed draft failed to advance snapshot');\n"
+              "'confirmed draft failed to advance snapshot');\n"            + "for(const [control,action] of [['#voiceValidate','validate'],['#voicePreviewDraft','previewDraft'],['#voiceApply','apply']]){"
+              "voiceMutationPending=false;voiceApplyNeedsReview=false;button.disabled=false;calls=null;"
+              "handlers[control].call(button);const req=calls.request;"
+              "check(req.url==='/api/zapret/voice/'+action&&req.data instanceof FormData,'Voice action transport '+action);"
+              "check(req.processData===false&&req.contentType===false,'Voice action flags '+action);"
+              "const wire=JSON.parse(req.data.get('voice_form_manifest'));"
+              "check(wire.action===action&&wire.snapshot===voiceSnapshot.val(),'Voice action manifest '+action);"
+              "check(!req.data.has('zapret[hostlist][telegramips]'),'Duplicate Voice action IPSET '+action);"
+              "check(wire.unchanged_lists.join()==='telegramips','Unchanged Voice manifest '+action);"
+              "check(!req.data.has('list_telegramips')&&!req.data.has('list_upload_manifest'),'Unchanged Voice IPSET uploaded '+action);"
+              "check(!req.data.has('zapret[sync][snapshot]'),'Duplicate Voice action baseline '+action); }\n"
+            + "voiceSnapshot.val('c'.repeat(64));const stale=voiceMultipart('validate');"
+              "check(stale.get('list_telegramips').size===Buffer.byteLength(large),'Stale baseline suppressed edit');"
+              "check(!JSON.parse(stale.get('voice_form_manifest')).unchanged_lists,'Stale omission manifest');"
+              "voiceSnapshot.val('b'.repeat(64));voiceListBaseline.lists.telegramips='different';"
+              "const changed=voiceMultipart('validate');check(changed.get('list_telegramips').size===Buffer.byteLength(large),'Changed list omitted');"
+
         )
         save_run = subprocess.run(
             ["node", "-"], input=save_script, text=True,

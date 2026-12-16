@@ -136,13 +136,19 @@ def preview_check(builder, label, candidate, expected_engine=None):
     return result, error
 
 
-def set_guest_lo0():
+def set_guest_lo0(target_mode=None, *, youtube_domain=None):
+    need(target_mode is None or target_mode in ('all', 'list', 'auto'),
+         'invalid guest-only target mode')
+    need(youtube_domain is None or (target_mode is not None and youtube_domain == 'example.org'),
+         'invalid guest-only HOSTLIST fixture')
     # Native model save is setup, BEFORE the read-only RUNNING preview.
     php = '''require_once("script/load_phalcon.php");
 $c=\\OPNsense\\Core\\Config::getInstance();$c->lock();try{
 $m=new \\OPNsense\\Zapret\\Zapret();
 $strategy="--filter-tcp=6545\\n--filter-l7=http\\n<HOSTLIST:youtube>\\n--payload=http_req\\n--lua-desync=multisplit:pos=method+2\\n";
-if(!$m->setNodeByReference("general.enabled","1") ||
+if((isset($argv[1]) && !$m->setNodeByReference("hostlist.mode",$argv[1])) ||
+ (isset($argv[2]) && !$m->setNodeByReference("hostlist.youtubedomains",$argv[2])) ||
+ !$m->setNodeByReference("general.enabled","1") ||
  !$m->setNodeByReference("general.waninterface","lo0") ||
  !$m->setNodeByReference("general.ports","6545") ||
  !$m->setNodeByReference("strategy.trafficargs",$strategy) ||
@@ -150,7 +156,10 @@ if(!$m->setNodeByReference("general.enabled","1") ||
  throw new \\RuntimeException("invalid disposable model");
 $c->save(["description"=>"P5b2b disposable lo0 setup"]);
 }finally{$c->unlock();}'''
-    need(run('/usr/local/bin/php', '-r', php, timeout=30).returncode == 0,
+    args = () if target_mode is None else (target_mode,)
+    if youtube_domain is not None:
+        args += (youtube_domain,)
+    need(run('/usr/local/bin/php', '-r', php, *args, timeout=30).returncode == 0,
          'guest-only-model-save-failed')
 
 
@@ -545,6 +554,19 @@ try {
         json.dumps(request, separators=(',', ':')).encode()).decode().rstrip('=')
     # This is the actual GUI/backend transaction; never set auto in XML
     # behind the one authoritative Config writer.
+    journal = Path('/var/db/zapret2/shared-apply/operation.json')
+    work = Path('/var/db/zapret2/shared-work')
+    print('P2_INSTALLED_AUTO_BASE=' + json.dumps({
+        'journal_present': journal.is_file() and not journal.is_symlink(),
+        'journal_directory_present': journal.parent.exists() or journal.parent.is_symlink(),
+        'ordinary_args_present': (active / 'dvtws.args').is_file(),
+        'voice_plan_present': (active / 'voice-plan.json').exists(),
+        'generation_map_present': (active / 'auto-detect-generation.json').exists(),
+        'active_root_present': (active / 'manifest.json').exists(),
+        'detached_work_count': len(list(work.iterdir())) if work.is_dir() and not work.is_symlink() else 0,
+        'saved_enabled': old.findtext('./OPNsense/Zapret/general/enabled') == '1',
+        'status_rc': run(str(SERVICE), 'status', timeout=25).returncode,
+    }, sort_keys=True), flush=True)
     prepared = run(cli, 'zapret', 'shared_apply', 'strategies', token, timeout=240)
     if prepared.returncode != 0 or b'applied-id=' not in prepared.stdout:
         # The real configd path has bounded phase receipts; preserve them

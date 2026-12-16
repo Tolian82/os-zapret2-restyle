@@ -89,8 +89,9 @@ def _checkpoint(slot: Path, intent: dict, uid: int, *,
         return None
     _directory(journal, uid)
     names = set(os.listdir(journal))
-    if names - {"plan.json", "checkpoint.json"} or "checkpoint.json" not in names:
-        if names - {"plan.json", "checkpoint.json"}:
+    from original_p1_inode_barrier import RECEIPTS
+    if names - ({"plan.json", "checkpoint.json"} | RECEIPTS) or "checkpoint.json" not in names:
+        if names - ({"plan.json", "checkpoint.json"} | RECEIPTS):
             raise CursorChainRefused("foreign_cursor_destination_artifact")
         return None
     if "plan.json" not in names:
@@ -313,7 +314,8 @@ class CursorChain:
                 if entry.name == "destination":
                     _directory(entry, self.receipts.uid)
                     for child in list(entry.iterdir()):
-                        if child.name not in {"plan.json", "checkpoint.json"}:
+                        from original_p1_inode_barrier import RECEIPTS
+                        if child.name not in ({"plan.json", "checkpoint.json"} | RECEIPTS):
                             raise CursorChainRefused("foreign_old_destination_entry")
                         self._check_old_file(child)
                         child.unlink()
@@ -389,7 +391,7 @@ class CursorChain:
 
     def ensure_capacity(self, proof: GenerationProof, *,
                         attest: Callable = attest_running_generation,
-                        workspace: Path | None = None) -> None:
+                        workspace: Path | None = None, _managed_context=None) -> None:
         """Crash-recover the same owner chain, then bound 512 fully ACKed slots.
 
         Original queue FD and running generation stay unchanged. First
@@ -399,7 +401,10 @@ class CursorChain:
         """
         from auto_detect_owner import LearningGenerationProof
         if isinstance(proof, LearningGenerationProof):
-            return self._ensure_learning_capacity(proof, workspace, attest=attest)
+            return self._ensure_learning_capacity(proof, workspace, attest=attest,
+                                                  _managed_context=_managed_context)
+        if _managed_context is not None:
+            raise CursorChainRefused("managed_learning_rollover_scope_required")
         if (not self.queue._held or not callable(attest) or attest() != proof):
             raise CursorChainRefused("original_rollover_queue_owner_required")
         root, epoch, epoch_raw = self._root(proof, create=False)
@@ -1125,7 +1130,8 @@ class CursorChain:
                     journal = slot / "destination"
                     _directory(journal, self.receipts.uid)
                     files = set(os.listdir(journal))
-                    if (not files.issubset({"plan.json", "checkpoint.json"}) or
+                    from original_p1_inode_barrier import RECEIPTS
+                    if (not files.issubset({"plan.json", "checkpoint.json"} | RECEIPTS) or
                             "checkpoint.json" in files and
                             "plan.json" not in files):
                         raise CursorChainRefused("learning_first_slot_foreign_plan")
@@ -1186,8 +1192,21 @@ class CursorChain:
             raise CursorChainRefused("learning_cycle_original_epoch_changed")
         return folder, seed, encoded
 
-    def learning_tip(self, proof, workspace, *, allow_unfinished_debug_cut=False):
+    def learning_tip(self, proof, workspace, *, allow_unfinished_debug_cut=False,
+                     reclaim_unsealed=True, _projection_targets=None,
+                     _projection_open=False, _managed_projection=False,
+                     _rollover_readback=False):
+        projection = _projection_targets is not None
+        if (type(_managed_projection) is not bool or type(_rollover_readback) is not bool or
+                (_managed_projection and not projection) or
+                (_rollover_readback and not _managed_projection) or
+                type(_projection_open) is not bool or
+                (_projection_open and not projection) or
+                (projection and (reclaim_unsealed or allow_unfinished_debug_cut))):
+            raise CursorChainRefused("learning_projection_readonly_required")
         folder, seed, epoch_raw = self.learning_epoch(proof, workspace)
+        if projection and not _rollover_readback and any(_entry(folder / name) for name in (NEXT, OLD)):
+            raise CursorChainRefused("learning_projection_rollover_incomplete")
         root = folder / CHAIN
         state = {}
         for n, label, path in proof.learning:
@@ -1202,14 +1221,22 @@ class CursorChain:
         result = dict(root=root, sequence=0, cycle=0, state=state, debug=debug,
                       previous_ack_sha256=_digest(epoch_raw), slot=None,
                       intent=None, epoch_sha256=_digest(epoch_raw))
+        if projection:
+            result["acked_plans"] = ()
+            result["acked_sha256"] = ()
         if not root.exists() and not root.is_symlink():
             return result
         _directory(root, self.receipts.uid)
         entries = set(os.listdir(root))
         if ANCHOR in entries:
             anchor, state = _learning_checked_anchor(root, proof, epoch_raw, self.receipts.uid)
+            if projection and (not _managed_projection or "managed_projection" not in anchor):
+                raise CursorChainRefused("learning_projection_history_rolled_over")
             result.update(cycle=anchor["cycle"], state=state, debug=anchor["debug"],
                           previous_ack_sha256=anchor["previous_ack_sha256"])
+            if "managed_projection" in anchor:
+                result.update(managed_projection=anchor["managed_projection"],
+                              projection_anchor_ack_sha256=anchor["previous_ack_sha256"])
             entries -= {ANCHOR, "anchor-native"}
         if entries - {name for name in entries if STEP.fullmatch(name)}:
             raise CursorChainRefused("learning_cycle_foreign_chain_entry")
@@ -1221,6 +1248,8 @@ class CursorChain:
             if not (slot / "intent.json").exists():
                 if set(os.listdir(slot)) not in (set(), {"native"}):
                     raise CursorChainRefused("learning_cycle_unsealed_source_has_effects")
+                if not reclaim_unsealed:
+                    raise CursorChainRefused("learning_cycle_unsealed_source_readonly")
                 # Before the aggregate intent exists no destination/native
                 # mutation is permitted. Reclaim only that incomplete
                 # private metadata, then freeze a new physical snapshot.
@@ -1250,12 +1279,19 @@ class CursorChain:
                 raise CursorChainRefused("learning_cycle_cursor_predecessor_changed")
             ack_file = slot / "ack.json"
             if not ack_file.exists() and not ack_file.is_symlink():
+                if projection and not _projection_open:
+                    raise CursorChainRefused("learning_projection_open_intent")
                 if name != max(entries):
                     raise CursorChainRefused("learning_cycle_successor_before_ack")
                 result.update(sequence=sequence, slot=slot, intent=intent)
                 return result
             ack, ack_raw = _load(ack_file, self.receipts.uid)
-            cp, cp_raw = learning_cycle_checkpoint(slot, intent, self.receipts.uid)
+            if projection:
+                cp, cp_raw, plan = learning_cycle_checkpoint(
+                    slot, intent, self.receipts.uid, targets=_projection_targets,
+                    _include_plan=True)
+            else:
+                cp, cp_raw = learning_cycle_checkpoint(slot, intent, self.receipts.uid)
             progress = _learning_native_records(slot / "progress", intent,
                                                  self.receipts.uid, progress=True)
             expected = dict(schema=3, kind="original-learning-cursor-acked",
@@ -1267,6 +1303,9 @@ class CursorChain:
                             debug=intent["debug"]["end"], ack_authorized=False)
             if ack != expected or ack_raw != _canonical(ack):
                 raise CursorChainRefused("learning_cycle_ack_not_original_checkpoint")
+            if projection:
+                result["acked_plans"] += (plan,)
+                result["acked_sha256"] += (_digest(ack_raw),)
             result.update(sequence=sequence + 1, state=progress,
                           debug=ack["debug"], previous_ack_sha256=_digest(ack_raw),
                           slot=None, intent=None)
@@ -1811,16 +1850,30 @@ class CursorChain:
             raise CursorChainRefused("learning_debug_cut_final_cursor_not_durable")
         return True
 
-    def _ensure_learning_capacity(self, proof, workspace, *, attest):
+    def _ensure_learning_capacity(self, proof, workspace, *, attest, _managed_context=None):
         """The original .next/.old anchor swap, carrying ALL N cursors.
 
         No pending inode, unread tail, destination or producer is removed.
         Only fully ACKed receipt history is reclaimed after the successor
         state has been fsynced and installed atomically.
         """
-        from auto_detect_original_v2_model import _native_rebind_stable_snapshot
+        from auto_detect_original_v2_model import (_native_rebind_stable_snapshot,
+            _fold_original_managed_learning_locked, _managed_rollover_scope)
+        if _managed_context is not None:
+            attest, _, _, _ = _managed_rollover_scope(self, proof, workspace, _managed_context)
         if not self.queue._held or not callable(attest) or attest() != proof:
             raise CursorChainRefused("learning_rollover_original_owner_required")
+        if _managed_context is None:
+            import sys
+            if sys.platform.startswith("freebsd"):
+                from shared_apply_operation import SharedApplyOperation
+                record = SharedApplyOperation(owner=0).read()
+                if type(record) is dict and "managed_learning_terminal" in record:
+                    raise CursorChainRefused("managed_learning_rollover_scope_required")
+        def fold():
+            if _managed_context is None:
+                raise CursorChainRefused("managed_learning_rollover_scope_required")
+            return _fold_original_managed_learning_locked(self, proof, workspace, _managed_context)
         folder, seed, epoch_raw = self.learning_epoch(proof, workspace)
         root, prepared, retired = folder / CHAIN, folder / NEXT, folder / OLD
         if retired.exists() or retired.is_symlink():
@@ -1831,9 +1884,14 @@ class CursorChain:
             elif prepared.exists() or prepared.is_symlink():
                 raise CursorChainRefused("learning_rollover_ambiguous_paths")
             else:
-                _learning_checked_anchor(root, proof, epoch_raw, self.receipts.uid)
+                installed, _ = _learning_checked_anchor(root, proof, epoch_raw, self.receipts.uid)
+                if "managed_projection" in installed or _managed_context is not None:
+                    if installed.get("managed_projection") != fold():
+                        raise CursorChainRefused("managed_learning_rollover_installed_changed")
                 self._erase_old_tree(retired)
-        tip = self.learning_tip(proof, workspace)
+        tip = self.learning_tip(proof, workspace, reclaim_unsealed=_managed_context is None)
+        if "managed_projection" in tip and _managed_context is None:
+            raise CursorChainRefused("managed_learning_rollover_scope_required")
         if tip["sequence"] < MAX_STEPS:
             if prepared.exists() or prepared.is_symlink():
                 raise CursorChainRefused("learning_rollover_without_terminal_chain")
@@ -1853,6 +1911,8 @@ class CursorChain:
                         native_numbers=list(tip["state"]),
                         native_sha256=_learning_records_digest(tip["state"]),
                         debug=tip["debug"], ack_authorized=False)
+        if _managed_context is not None:
+            expected["managed_projection"] = fold()
         for cursor in [tip["debug"], *(s for row in tip["state"].values() for s in row["streams"])]:
             st, data, _ = _native_rebind_stable_snapshot(
                 Path(cursor["path"]), self.receipts.uid, self.queue.writer_gid,
@@ -1874,10 +1934,14 @@ class CursorChain:
         proposed, state = _learning_checked_anchor(prepared, proof, epoch_raw, self.receipts.uid)
         if proposed != expected or state != tip["state"] or attest() != proof or self.learning_tip(proof, workspace) != tip:
             raise CursorChainRefused("learning_rollover_state_changed_before_swap")
+        if _managed_context is not None and fold() != expected["managed_projection"]:
+            raise CursorChainRefused("managed_learning_rollover_projection_raced")
         root.rename(retired)
         _sync(folder)
         prepared.rename(root)
         _sync(folder)
+        if _managed_context is not None and fold() != expected["managed_projection"]:
+            raise CursorChainRefused("managed_learning_rollover_successor_changed")
         self._erase_old_tree(retired)
         if attest() != proof or self.learning_tip(proof, workspace)["cycle"] != expected["cycle"]:
             raise CursorChainRefused("learning_rollover_successor_not_published")
@@ -2041,11 +2105,22 @@ class CursorChain:
         return _learning_prepared(slot, intent)
 
     def attest_learning_cycle_prefix(self, proof, workspace, slot, intent, *,
-                                      attest, inspect=probe_pending_fd):
+                                      attest, inspect=probe_pending_fd,
+                                      _s13_ci_step=None, _s13_ci_fd_diag=False):
         from auto_detect_original_v2_model import _native_rebind_stable_snapshot
+        # Optional native CI-only read-only callback. Never changes the
+        # original source, FD census, attester, cursor or ACK decision.
+        # Production callers omit the callback entirely.
+        def observe(tag):
+            if _s13_ci_step is not None:
+                _s13_ci_step(tag)
+        observe("prefix_entry")
         self.learning_epoch(proof, workspace)
+        observe("prefix_epoch")
         learning_cycle_source_fields(slot, intent, self.receipts.uid)
+        observe("prefix_source")
         native = _learning_native_records(slot / "native", intent, self.receipts.uid)
+        observe("prefix_records")
         expected = {n: (label, path) for n, label, path in proof.learning}
         if (set(native) != set(expected) or attest() != proof or
                 intent["owner_pid"] != proof.owner.pid or
@@ -2055,21 +2130,57 @@ class CursorChain:
         for n, row in native.items():
             if (row["hostlist"], row["path"]) != expected[n]:
                 raise CursorChainRefused("learning_cycle_sealed_native_map_changed")
+        observe("prefix_owner")
         cursors = [s["end"] for row in native.values() for s in row["streams"]]
         cursors.append(intent["debug"]["end"])
         snapshots = {}
         for _ in range(2):
+            observe("prefix_scan")
             for cursor in cursors:
+                observe("prefix_scan_pre")
                 path = Path(cursor["path"])
                 st, data, _ = _native_rebind_stable_snapshot(
                     path, self.receipts.uid, self.queue.writer_gid, allowed_links=(1,))
+                observe("prefix_scan_read")
                 _learning_prefix(cursor, st, data)
                 snapshots[str(path)] = (st, data)
-                if inspect(path, st.st_dev, st.st_ino, owner=proof.owner,
-                           writer_gid=self.queue.writer_gid) is not FDState.DRAINED:
-                    raise CursorChainRefused("learning_cycle_sealed_native_busy")
+                observe("prefix_scan_fd_pre")
+                # This keyword is present ONLY in the guarded C3 native
+                # diagnostic path and forwards to the unchanged global FD
+                # census. Injected portable source inspectors see no change.
+                inspect_args = dict(owner=proof.owner,
+                                    writer_gid=self.queue.writer_gid)
+                fd_step = "unclassified"
+                def observe_fd(tag):
+                    nonlocal fd_step
+                    fd_step = tag
+                    observe(tag)
+                if _s13_ci_step is not None or _s13_ci_fd_diag:
+                    inspect_args["_s13_ci_step"] = observe_fd
+                fd_state = inspect(path, st.st_dev, st.st_ino, **inspect_args)
+                if fd_state is not FDState.DRAINED:
+                    if fd_state is FDState.BUSY or not (_s13_ci_fd_diag or _s13_ci_step is not None):
+                        raise CursorChainRefused("learning_cycle_sealed_native_busy")
+                    # Only fixed native source labels, no raw fstat/paths.
+                    # UNKNOWN remains a refusal, not evidence of an open FD.
+                    known = {"fd_open_pre", "fd_open", "fd_owner_pre", "fd_owner",
+                             "fd_census_pre", "fd_census", "fd_owner2_pre", "fd_owner2",
+                             "fd_inode", "fd_census_rc", "fd_census_stderr",
+                             "fd_census_empty", "fd_census_size",
+                             "fd_census_stderr_process_gone",
+                             "fd_census_stderr_file_gone",
+                             "fd_census_stderr_permission",
+                             "fd_census_stderr_memory",
+                             "fd_census_stderr_file_type",
+                             "fd_census_stderr_process_table",
+                             "fd_census_stderr_mixed"}
+                    reason = fd_step if fd_step in known else "unclassified"
+                    raise CursorChainRefused("learning_cycle_sealed_native_unknown_" + reason)
+                observe("prefix_scan_fd")
             if attest() != proof:
                 raise CursorChainRefused("learning_cycle_sealed_owner_raced")
+            observe("prefix_scan_owner")
+        observe("prefix_correlate")
         # Prefix hashes alone cannot authorize a forged observation. Apply
         # the original exact ADD/N/path/native-row correlation again to the
         # immutable start/end cuts, independently of later producer appends.
@@ -2106,6 +2217,7 @@ class CursorChain:
             observations.append(dict(hostname=event["host"], hostlist=row["hostlist"]))
         if any(remaining.values()) or observations != intent["observations"]:
             raise CursorChainRefused("learning_cycle_sealed_observations_changed")
+        observe("prefix_done")
         return dict(source_intent_sha256=_digest(_canonical(intent)),
                     p2b_drained=True, commit_authorized=False, ack_authorized=False)
 
@@ -2423,7 +2535,7 @@ def _learning_debug_cut_receipts(slot, proof, tip, uid, *, allow_unsealed=False)
 
 def _learning_checked_anchor(root, proof, epoch_raw, uid):
     anchor, raw = _load(root / ANCHOR, uid)
-    if (raw != _canonical(anchor) or set(anchor) != {
+    if (raw != _canonical(anchor) or set(anchor) - {"managed_projection"} != {
             "schema", "kind", "generation", "epoch_sha256", "native_map_sha256",
             "final_args_sha256", "cycle", "previous_ack_sha256", "native_numbers",
             "native_sha256", "debug", "ack_authorized"} or
@@ -2437,6 +2549,15 @@ def _learning_checked_anchor(root, proof, epoch_raw, uid):
             not HEX64.fullmatch(str(anchor["previous_ack_sha256"])) or
             anchor["ack_authorized"] is not False):
         raise CursorChainRefused("learning_rollover_anchor_not_original_epoch")
+    if "managed_projection" in anchor:
+        base = anchor["managed_projection"]
+        if (type(base) is not dict or set(base) != {"boundary_sha256", "tree_sha256", "postimages", "ack_sha256"} or
+                any(type(base[key]) is not str or not HEX64.fullmatch(base[key])
+                    for key in ("boundary_sha256", "tree_sha256", "ack_sha256")) or
+                base["ack_sha256"] != anchor["previous_ack_sha256"] or
+                type(base["postimages"]) is not dict or set(base["postimages"]) != {"youtube", "user"} or
+                any(type(v) is not str or not HEX64.fullmatch(v) for v in base["postimages"].values())):
+            raise CursorChainRefused("invalid_managed_learning_rollover_projection")
     state = _learning_native_records(root / "anchor-native", anchor, uid, progress=True)
     if _learning_records_digest(state) != anchor["native_sha256"]:
         raise CursorChainRefused("learning_rollover_anchor_N_state_changed")
@@ -2493,7 +2614,7 @@ def learning_cycle_source_fields(folder, intent, uid):
                 source_intent_sha256=_digest(_canonical(intent)))
 
 
-def learning_cycle_checkpoint(slot, intent, uid, *, targets=None):
+def learning_cycle_checkpoint(slot, intent, uid, *, targets=None, _include_plan=False):
     plan, raw = qualified_destination_plan(slot, intent, uid, targets=targets)
     source = learning_cycle_source_fields(slot, intent, uid)
     cp, cp_raw = _load(slot / "destination" / "checkpoint.json", uid)
@@ -2504,4 +2625,6 @@ def learning_cycle_checkpoint(slot, intent, uid, *, targets=None):
                     committed_cursor_sha256=source["debug_end_sha256"], ack_authorized=False)
     if cp != expected or cp_raw != _canonical(cp):
         raise CursorChainRefused("learning_cycle_checkpoint_not_original")
+    if _include_plan:
+        return cp, cp_raw, plan
     return cp, cp_raw

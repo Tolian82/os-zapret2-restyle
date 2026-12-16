@@ -24,7 +24,6 @@ UPSTREAM_SHA = "79a5f88b7b27a706c10511ea5587c9d0e0dbdced"
 # Actual dependency consumers: setup.sh, engine compile and private CA.
 # Resolve package origins and versions ONLY from the target catalog.
 REQUIRED = {
-    "engine-build-make": ("gmake",),
     "engine-build-pkgconf": ("pkgconf",),
     "engine-runtime-luajit": ("luajit",),
     "setup-git": ("git-lite", "git"),
@@ -131,6 +130,7 @@ def main():
         installed_python = mk.qualify_python_provider()
         need(command("opnsense-version", "-a") == PRODUCT_ABI,
              "OPNSENSE_PRODUCT_ABI_NOT_26_7")
+        need(Path("/usr/bin/make").is_file(), "BASE_FREEBSD_MAKE_MISSING")
         need(command("pkg", "config", "ABI") == EXPECTED_ABI,
              "OPNSENSE_PKG_ABI_WRONG")
         raw = command("pkg", "rquery", "-r", REPOSITORY, "%n|%o|%v")

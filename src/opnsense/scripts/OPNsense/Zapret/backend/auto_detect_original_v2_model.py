@@ -28,7 +28,8 @@ from auto_detect_epoch_receipts import ReceiptRefused, _read
 from auto_detect_fd import FDState, probe_pending_fd
 from auto_detect_original_v2_source import (qualified_current_source,
                                             detached_original_raw, OriginalSourceRefused)
-from auto_detect_owner import GenerationProof, attest_running_generation
+from auto_detect_owner import (GenerationProof, attest_running_generation,
+                               attest_original_stopped_learning_for_scope)
 from auto_detect_owned_sources import (KNOWN_HOSTLISTS, OwnedSourcesRefused,
                                        read_owned)
 from domain_policy import (AutoDomainPolicyError, DomainPolicyError,
@@ -2063,9 +2064,10 @@ def prepare_original_learning_forward_second_slot_locked(
             if ((slot / "destination").exists() or
                     (slot / "destination").is_symlink()):
                 _directory(slot / "destination", writer.receipts.uid)
+                from original_p1_inode_barrier import RECEIPTS
                 if "intent.json" not in os.listdir(slot) or (
                         set(os.listdir(slot / "destination")) -
-                        {"plan.json", "checkpoint.json"}):
+                        ({"plan.json", "checkpoint.json"} | RECEIPTS)):
                     raise V2OriginalConfigRefused(
                         "learning_second_slot_destination_before_source_intent")
         else:
@@ -3196,6 +3198,7 @@ def _recover_original_learning_partial_locked(
         attest, inspect, psl: PublicSuffixList | None,
         config_fd: int | None = None,
         config_path: Path | None = None,
+        _preview_only: bool = False,
 ) -> dict:
     """Resume ONE already-published original WAL preimage, never a new P1.
 
@@ -3224,6 +3227,15 @@ def _recover_original_learning_partial_locked(
                 for name in KNOWN_HOSTLISTS) or
             not callable(attest) or attest() != proof):
         raise V2OriginalConfigRefused("learning_partial_original_locks_required")
+    if type(_preview_only) is not bool:
+        raise V2OriginalConfigRefused("learning_partial_preview_mode_invalid")
+    if _preview_only:
+        # Other historical prepare adapters may publish receipts. Only
+        # the independent cycle prefix attester is read-only here.
+        from auto_detect_original_history import _held
+        if intent.get("kind") != "original-learning-cycle-prepared":
+            raise V2OriginalConfigRefused("learning_partial_preview_cycle_required")
+        _held(writer, proof, workspace, config_fd, config_path, attest)
     plan, raw_plan = qualified_destination_plan(
         slot, intent, writer.receipts.uid, targets=writer.targets)
     if (plan.get("schema") != 3 or "live" not in plan or
@@ -3282,6 +3294,7 @@ def _recover_original_learning_partial_locked(
     # installed Found. Reconstruct the BEFORE snapshot from the sealed
     # per-target plan only. If edits/reordering make it ambiguous, REFUSE.
     original = {}
+    found_states = {}
     all_names = (*KNOWN_HOSTLISTS, "auto")
     for name in all_names:
         path = writer.targets[name]
@@ -3307,6 +3320,11 @@ def _recover_original_learning_partial_locked(
         else:
             raise V2OriginalConfigRefused(
                 "learning_partial_foreign_found_edit")
+        if _preview_only:
+            if hashlib.sha256(_edit(before, write["add"], write["remove"])).hexdigest() != write["after"]:
+                raise V2OriginalConfigRefused("learning_partial_found_plan_diverged")
+            if write["before"] != write["after"]:
+                found_states[name] = current_sha == write["after"]
         original[name] = before.decode("utf-8")
     if read_owned(owned_root, owner_uid=writer.receipts.uid) is None:
         raise V2OriginalConfigRefused("learning_partial_owned_ledger_absent")
@@ -3363,6 +3381,24 @@ def _recover_original_learning_partial_locked(
     recheck = original_source_recheck()
     if recheck != prefix or attest() != proof:
         raise V2OriginalConfigRefused("learning_partial_source_raced")
+    if _preview_only:
+        installed, remaining = [], []
+        for name, done in sorted(found_states.items()):
+            if done:
+                if remaining:
+                    raise V2OriginalConfigRefused("learning_partial_found_order_changed")
+                installed.append(name)
+            else:
+                remaining.append(name)
+        if (qualified_destination_plan(slot, intent, writer.receipts.uid,
+                                       targets=writer.targets) != (plan, raw_plan) or
+                raw_plan != _canonical(plan) or
+                (slot / "destination" / "checkpoint.json").exists() or
+                (slot / "destination" / "checkpoint.json").is_symlink()):
+            raise V2OriginalConfigRefused("learning_partial_preview_plan_changed")
+        _held(writer, proof, workspace, config_fd, config_path, attest)
+        return dict(plan=plan, plan_sha256=hashlib.sha256(raw_plan).hexdigest(),
+                    installed_found=tuple(installed), remaining_found=tuple(remaining))
     # The EXISTING original CAS writer checks physical per-target inode
     # identity again and writes Found before managed then one checkpoint.
     completion = writer._locked_commit(
@@ -3620,8 +3656,7 @@ def _original_stopped_learning_live_preimages(
         # Production cannot turn a synthetic FD9 callback into a STOPPED
         # lifecycle witness: prove the real saved owner/epoch and zero
         # dvtws2/supervisor under the *same* lifecycle lock.
-        from auto_detect_owner import attest_learning_stopped_generation
-        if attest_learning_stopped_generation() != proof:
+        if attest_original_stopped_learning_for_scope(attest) != proof:
             raise V2OriginalConfigRefused("learning_stopped_original_owner_not_stopped")
     canonical = {}
     for name in KNOWN_HOSTLISTS:
@@ -3660,6 +3695,7 @@ def _commit_with_original_learning_slot(
         global_exclude: str, attest, inspect=probe_pending_fd,
         psl: PublicSuffixList | None = None,
         sequence: int = 2, prepare=None, stopped: bool = False,
+        _managed_terminal_record=None,
 ) -> dict:
     """Original schema3 source -> SAME Found/managed P2k2b WAL.
 
@@ -3702,8 +3738,11 @@ def _commit_with_original_learning_slot(
         raise V2OriginalConfigRefused(
             "learning_third_original_config_fd9_model_required")
 
-    if type(stopped) is not bool:
+    if type(stopped) is not bool or (stopped and _managed_terminal_record is not None):
         raise V2OriginalConfigRefused("learning_forward_invalid_stop_mode")
+
+    if _managed_terminal_record is not None:
+        attest, _, _, _ = _managed_terminal_attester(_managed_terminal_record, proof, config_fd)
 
     def config_held():
         assert_inherited_config_fd(
@@ -3714,8 +3753,7 @@ def _commit_with_original_learning_slot(
             raise V2OriginalConfigRefused(
                 "learning_forward_original_config_owner_changed")
         if stopped and sys.platform.startswith("freebsd"):
-            from auto_detect_owner import attest_learning_stopped_generation
-            if attest_learning_stopped_generation() != proof:
+            if attest_original_stopped_learning_for_scope(attest) != proof:
                 raise V2OriginalConfigRefused(
                     "learning_forward_original_stopped_not_attested")
 
@@ -3751,6 +3789,13 @@ def _commit_with_original_learning_slot(
                      intent.get("kind") != "original-learning-cycle-prepared")):
                 raise V2OriginalConfigRefused(
                     "learning_forward_third_slot_not_original")
+            if _managed_terminal_record is not None:
+                _preflight_original_managed_learning_open_locked(
+                    writer, proof, workspace, config_fd=config_fd,
+                    config_path=config_path, owned_root=owned_root,
+                    manual_hostlists=manual_hostlists, global_exclude=global_exclude,
+                    attest=attest, inspect=inspect, psl=psl,
+                    managed_terminal_record=_managed_terminal_record)
             source = _original_source_plan_fields(slot, intent, writer.receipts.uid)
             raw = _canonical({"observations": intent["observations"]})
             checkpoint_file = slot / "destination" / "checkpoint.json"
@@ -4565,10 +4610,1457 @@ def _complete_original_learning_cycle_locked(
     return ack
 
 
+def _managed_terminal_attester(record, proof, config_fd):
+    """Select the exact pair, never let a caller substitute a proof callback."""
+    from auto_detect_owner import attest_managed_learning_terminal
+    from shared_apply_operation import SharedApplyOperation, _managed_learning_terminal_pair
+    _, (physical, _), edit, anchor = _managed_learning_terminal_pair(record)
+    epoch = record["managed_learning_terminal"]["learning"]["epoch_sha256"]
+    store = SharedApplyOperation(owner=0)
+    def attest():
+        if (store.read() != record or
+                attest_managed_learning_terminal(record, config_fd) != (proof, epoch) or
+                (proof.generation, proof.operation_id, proof.owner_candidate_sha256) !=
+                (physical["id"], physical["id"], physical["candidate"])):
+            raise V2OriginalConfigRefused("managed_terminal_projection_owner_changed")
+        return proof
+    return attest, edit, epoch, anchor
+
+
+def _managed_rollover_scope(chain, proof, workspace, context):
+    from auto_detect_original_history import _held
+    if type(context) is not tuple or len(context) != 4:
+        raise V2OriginalConfigRefused("managed_rollover_context_required")
+    writer, record, config_fd, config_path = context
+    if not isinstance(writer, DestinationCommit) or chain.queue is not writer.queue or chain.receipts is not writer.receipts:
+        raise V2OriginalConfigRefused("managed_rollover_original_writer_required")
+    attest, edit, epoch, anchor = _managed_terminal_attester(record, proof, config_fd)
+    _held(writer, proof, workspace, config_fd, config_path, attest)
+    return attest, edit, epoch, anchor
+
+
+def _fold_original_managed_learning_locked(chain, proof, workspace, context):
+    """Original rollover only: carry the verified CAS/ACK projection in its anchor.
+
+    This is not a new P1 writer or an admission for any public worker. The
+    existing Config, queue and destination locks must already be held.
+    """
+    from auto_detect_original_history import _held
+    from shared_apply_seal import _fold_managed_learning_tree
+    attest, edit, epoch, anchor = _managed_rollover_scope(chain, proof, workspace, context)
+    writer, _, config_fd, config_path = context
+    def snapshot():
+        _held(writer, proof, workspace, config_fd, config_path, attest)
+        writer.queue._verify()
+        return chain.learning_tip(proof, workspace, reclaim_unsealed=False,
+            _projection_targets=writer.targets, _managed_projection=True, _rollover_readback=True)
+    first = snapshot()
+    result = _fold_managed_learning_tree(workspace, COMMON_ACTIVE, first,
+        owner=writer.receipts.uid, edit=edit, epoch=epoch, anchor=anchor)
+    if snapshot() != first:
+        raise V2OriginalConfigRefused("managed_rollover_history_changed")
+    return result
+
+
+def preview_original_acked_learning_tree_locked(
+        writer, proof, workspace, *, config_fd, config_path, attest,
+        managed_terminal_record=None):
+    """Read-only full cycle-zero P1 proof under existing FD9/P2a/Config/GUI.
+
+    No Start, ACK, P1 completion, rollover recovery, or new lock is authorized.
+    A partial cursor/plan belongs to a separate recovery path.
+    """
+    return _preview_original_acked_learning_tree(
+        writer, proof, workspace, config_fd=config_fd, config_path=config_path,
+        attest=attest, detached=False, managed_terminal_record=managed_terminal_record)
+
+
+def observe_original_acked_learning_tree_locked(
+        writer, proof, workspace, *, config_fd, config_path, attest):
+    """Detached read-only projection; no FD9, ACK or physical authorization.
+
+    Original queue, native Config and existing target locks still protect the
+    complete history. The caller must independently repeat its saved/native
+    owner observations. Never use this result as a lifecycle permit.
+    """
+    return _preview_original_acked_learning_tree(
+        writer, proof, workspace, config_fd=config_fd, config_path=config_path,
+        attest=attest, detached=True)
+
+
+def _preview_original_acked_learning_tree(
+        writer, proof, workspace, *, config_fd, config_path, attest, detached,
+        managed_terminal_record=None):
+    from auto_detect_original_history import _held
+    from shared_apply_seal import (_project_acked_learning_tree, _project_learning_tree,
+                                   _project_managed_learning_tree)
+
+    if managed_terminal_record is not None:
+        if detached:
+            raise V2OriginalConfigRefused("managed_terminal_projection_fd9_required")
+        attest, edit, epoch, anchor = _managed_terminal_attester(managed_terminal_record, proof, config_fd)
+
+    def snapshot():
+        if not detached and sys.platform.startswith("freebsd"):
+            from voice_ipfw_adapter import require_lifecycle_lock
+            require_lifecycle_lock()
+        _held(writer, proof, workspace, config_fd, config_path, attest)
+        queue = writer.queue
+        queue._verify()
+        fd = queue.locked_fd
+        chain = CursorChain(writer.receipts, queue)
+        tip = chain.learning_tip(proof, workspace, reclaim_unsealed=False,
+                                 _projection_targets=writer.targets,
+                                 _managed_projection=managed_terminal_record is not None)
+        if ((tip["cycle"] != 0 and managed_terminal_record is None) or tip["slot"] is not None or
+                tip["intent"] is not None or tip.get("debug_cut_pending") is not None or
+                len(tip["acked_plans"]) != tip["sequence"] or queue.segments() or
+                queue.locked_fd != fd):
+            raise V2OriginalConfigRefused("learning_projection_incomplete_history")
+        _held(writer, proof, workspace, config_fd, config_path, attest)
+        if not detached and sys.platform.startswith("freebsd"):
+            require_lifecycle_lock()
+        return tip
+
+    first = snapshot()
+    if managed_terminal_record is not None:
+        digest = _project_managed_learning_tree(workspace, COMMON_ACTIVE, first,
+            owner=writer.receipts.uid, edit=edit, epoch=epoch, anchor=anchor)
+    elif detached:
+        # The integrity primitive is not an FD9/physical transition grant.
+        # Keep the original FD9-only ACK projection entrypoint unchanged.
+        digest, _, _ = _project_learning_tree(
+            workspace, COMMON_ACTIVE, first["acked_plans"], owner=writer.receipts.uid)
+    else:
+        digest = _project_acked_learning_tree(
+            workspace, COMMON_ACTIVE, first["acked_plans"], owner=writer.receipts.uid)
+    if snapshot() != first:
+        raise V2OriginalConfigRefused("learning_projection_history_changed")
+    return digest
+
+
+def _original_learning_pending_from_tip(tip, managed_terminal_record):
+    """Use only old cursor names already pinned by the original ACK chain."""
+    if managed_terminal_record is None:
+        return set()
+    return {Path(cursor["path"]) for row in tip["state"].values()
+            for cursor in row["streams"][1:]}
+
+
+def preview_original_partial_learning_tree_locked(
+        writer, proof, workspace, *, config_fd, config_path, owned_root,
+        manual_hostlists, global_exclude, attest, inspect=probe_pending_fd,
+        psl=None, managed_terminal_record=None):
+    """Read-only, pre-checkpoint original P1 recovery evidence.
+
+    No new plan, native cleanup, checkpoint, ACK, or physical Start grant.
+    Ordinary STOPPED remains cycle-zero; a RUNNING managed pair may use its
+    qualified rollover anchor. Checkpointed-but-unACKed remains separate.
+    """
+    from auto_detect_original_history import _held
+    from shared_apply_seal import _project_partial_learning_tree, _project_managed_learning_tree
+    from auto_detect_destination_commit import _file_identity
+
+    if managed_terminal_record is not None:
+        attest, edit, epoch, anchor = _managed_terminal_attester(managed_terminal_record, proof, config_fd)
+
+    def snapshot():
+        if sys.platform.startswith("freebsd"):
+            from voice_ipfw_adapter import require_lifecycle_lock
+            require_lifecycle_lock()
+            if managed_terminal_record is None and attest_original_stopped_learning_for_scope(attest) != proof:
+                raise V2OriginalConfigRefused("learning_partial_not_stopped_owner")
+        _held(writer, proof, workspace, config_fd, config_path, attest)
+        queue = writer.queue
+        queue._verify()
+        fd = queue.locked_fd
+        chain = CursorChain(writer.receipts, queue)
+        tip = chain.learning_tip(proof, workspace, reclaim_unsealed=False,
+                                 _projection_targets=writer.targets,
+                                 _projection_open=True,
+                                 _managed_projection=managed_terminal_record is not None)
+        if ((tip["cycle"] != 0 and managed_terminal_record is None) or
+                tip["slot"] is None or tip["intent"] is None or
+                tip.get("debug_cut_pending") is not None or
+                len(tip["acked_plans"]) != tip["sequence"] or
+                set(queue.segments()) != _original_learning_pending_from_tip(
+                    tip, managed_terminal_record)):
+            raise V2OriginalConfigRefused("learning_partial_open_history_required")
+        slot, intent = tip["slot"], tip["intent"]
+        if (intent.get("generation") != proof.generation or
+                intent.get("operation_id") != proof.operation_id or
+                intent.get("owner_candidate_sha256") != proof.owner_candidate_sha256 or
+                intent.get("final_args_sha256") != proof.final_args_sha256 or
+                intent.get("native_map_sha256") != proof.native_map_sha256):
+            raise V2OriginalConfigRefused("learning_partial_intent_owner_changed")
+        if set(p.name for p in slot.iterdir()) != {"intent.json", "native", "destination"}:
+            raise V2OriginalConfigRefused("learning_partial_foreign_slot_state")
+        qualified = _recover_original_learning_partial_locked(
+            writer, proof, workspace, slot, intent, owned_root=owned_root,
+            manual_hostlists=manual_hostlists, global_exclude=global_exclude,
+            attest=attest, inspect=inspect, psl=psl, config_fd=config_fd,
+            config_path=config_path, _preview_only=True)
+        if managed_terminal_record is None:
+            projected = _project_partial_learning_tree(
+                workspace, COMMON_ACTIVE, tip["acked_plans"], qualified["plan"],
+                owner=writer.receipts.uid)
+        else:
+            projected = _project_managed_learning_tree(
+                workspace, COMMON_ACTIVE, tip, owner=writer.receipts.uid,
+                edit=edit, epoch=epoch, anchor=anchor, pending=qualified["plan"])
+        if projected["installed_live"] and qualified["remaining_found"]:
+            raise V2OriginalConfigRefused("learning_partial_live_before_found")
+        # Pin all original destination bytes and identities, including
+        # untouched Found targets and managed files, across both passes.
+        paths = list(writer.targets.values()) + [
+            COMMON_ACTIVE / "managed" / ("hostlist-" + name + ".txt")
+            for name in KNOWN_HOSTLISTS]
+        pins = {}
+        for path in paths:
+            data, st = _target(path, writer.receipts.uid)
+            pins[str(path)] = (_file_identity(st), hashlib.sha256(data).hexdigest())
+        _held(writer, proof, workspace, config_fd, config_path, attest)
+        if (queue.locked_fd != fd or set(queue.segments()) !=
+                _original_learning_pending_from_tip(tip, managed_terminal_record)):
+            raise V2OriginalConfigRefused("learning_partial_queue_changed")
+        if sys.platform.startswith("freebsd"):
+            require_lifecycle_lock()
+            if managed_terminal_record is None and attest_original_stopped_learning_for_scope(attest) != proof:
+                raise V2OriginalConfigRefused("learning_partial_stopped_owner_changed")
+        return tip, qualified, projected, pins
+
+    first = snapshot()
+    if snapshot() != first:
+        raise V2OriginalConfigRefused("learning_partial_projection_changed")
+    tip, qualified, projected, _ = first
+    return dict(projected, sequence=tip["sequence"],
+                previous_ack_sha256=tip["previous_ack_sha256"],
+                plan_sha256=qualified["plan_sha256"],
+                installed_found=qualified["installed_found"],
+                remaining_found=qualified["remaining_found"])
+
+
+def _s13_c3_checkpoint_drift(first: tuple, second: tuple) -> str:
+    """Fixed category only: never print mutable paths, bytes, hashes or IDs.
+
+    The caller MUST still REFUSE on every mismatch. This cannot become an
+    authorization to retry a snapshot or a replacement for exact equality.
+    """
+    if (type(first) is not tuple or type(second) is not tuple or
+            len(first) != 6 or len(second) != 6):
+        return "unknown"
+    kinds = ("tip", "checkpoint", "checkpointbytes", "plan",
+             "projection", "pins")
+    for index, kind in enumerate(kinds):
+        left, right = first[index], second[index]
+        if left == right:
+            continue
+        if kind in ("tip", "plan", "projection"):
+            if type(left) is dict and type(right) is dict:
+                allowed = (
+                    ("state", "intent", "slot", "sequence", "cycle",
+                     "acked_plans", "debug", "root", "previous_ack_sha256")
+                    if kind == "tip" else
+                    ("live", "writes", "source_intent_sha256")
+                    if kind == "plan" else
+                    ("tree_sha256", "installed_live", "remaining_live"))
+                for field in allowed:
+                    if left.get(field) != right.get(field):
+                        return kind + "_" + field
+            return kind + "_other"
+        if kind == "pins":
+            if type(left) is not dict or type(right) is not dict:
+                return "pins_other"
+            if set(left) != set(right):
+                return "pins_names"
+            # The original writer orders auto, youtube, user, then exactly
+            # two installed managed images. Never emit actual file paths.
+            ordinal = ("first", "second", "third", "fourth", "fifth")
+            for pos, path in enumerate(left):
+                if left[path] == right[path]:
+                    continue
+                if pos >= len(ordinal):
+                    return "pins_other"
+                a, b = left[path], right[path]
+                field = "other"
+                if (type(a) is tuple and type(b) is tuple and
+                        len(a) == len(b) == 2):
+                    if a[1] != b[1]:
+                        field = "hash"
+                    elif (type(a[0]) is tuple and type(b[0]) is tuple and
+                          len(a[0]) == len(b[0]) == 5):
+                        for n, key in enumerate(("device", "inode", "ctime",
+                                                 "mtime", "size")):
+                            if a[0][n] != b[0][n]:
+                                field = key
+                                break
+                return "pins_" + ordinal[pos] + "_" + field
+            return "pins_other"
+        return kind
+    return "unknown"
+
+
+def _s13_c3_p1_ctime_boundary(post, first, second, atimes) -> str:
+    """Classify existing P1 and full-checkpoint metadata; never grant ACK.
+
+    This CI-only helper emits fixed labels, not values, paths or user data.
+    An absent/replayed writer pin or any unrelated mutation stays unknown.
+    """
+    path = str(COMMON_ACTIVE / "managed" / "hostlist-youtube.txt")
+    if (type(post) is not dict or type(first) is not dict or
+            type(second) is not dict or type(atimes) is not list or
+            len(atimes) != 2 or
+            type(post.get("youtube")) is not tuple or
+            len(post["youtube"]) != 2 or
+            type(first.get(path)) is not tuple or
+            type(second.get(path)) is not tuple):
+        return "unknown"
+    pin, p_atime = post["youtube"]
+    a, b = first[path], second[path]
+    if (type(pin) is not tuple or len(pin) != 5 or
+            type(p_atime) is not int or
+            len(a) != 2 or len(b) != 2 or
+            type(a[0]) is not tuple or type(b[0]) is not tuple or
+            len(a[0]) != 5 or len(b[0]) != 5 or
+            any(type(x) is not int for x in pin + a[0] + b[0]) or
+            a[1] != b[1] or a[0][:2] != b[0][:2] or
+            a[0][3:] != b[0][3:] or a[0][2] == b[0][2] or
+            any(type(row) is not tuple or len(row) < 4 or
+                type(row[3]) is not int for row in atimes)):
+        return "unknown"
+    if pin[:2] != a[0][:2] or pin[3:] != a[0][3:]:
+        return "foreign"
+    # Strict original failure transport accepts ASCII letters and '_'
+    # only. Never put a digit, path, time or inode into a reason.
+    point = ("postfirst" if pin[2] == a[0][2] else
+             "postsecond" if pin[2] == b[0][2] else "postprior")
+    access = ("atime" if (p_atime != atimes[0][3] or
+                          atimes[0][3] != atimes[1][3]) else "noatime")
+    return point + "_ctime_" + access
+
+
+def _s13_c3_ctime_phase(samples: list) -> str:
+    """CI-only read-only ctime transition classifier, never an ACK permit.
+
+    Sample additional atime/mtime/size from the SAME original lstat. No
+    additional IO, file changes, paths, timestamps, or identities are emitted.
+    The production double-read still refuses on every physical mismatch.
+    """
+    names = {"entry", "queue", "tip", "checkpoint", "prefix", "found",
+             "projection", "pins", "return", "prefix_entry", "prefix_epoch",
+             "prefix_source", "prefix_records", "prefix_owner",
+             "prefix_scan", "prefix_scan_pre", "prefix_scan_read",
+             "prefix_scan_fd_pre", "prefix_scan_fd", "prefix_scan_owner",
+             "prefix_correlate", "prefix_done", "fd_open_pre", "fd_open",
+             "fd_owner_pre", "fd_owner", "fd_census_pre", "fd_census",
+             "fd_owner2_pre", "fd_owner2", "fd_inode"}
+    if (type(samples) is not list or len(samples) != 2 or
+            any(type(group) is not list or not 9 <= len(group) <= 96
+                for group in samples)):
+        return "unknown"
+    ordered = [sample for group in samples for sample in group]
+    if any(type(sample) is not tuple or len(sample) != 3 or
+           sample[0] not in names or
+           type(sample[1]) is not int or type(sample[2]) is not tuple or
+           len(sample[2]) not in (5, 8) or
+           any(type(field) is not int for field in sample[2])
+           for sample in ordered):
+        return "unknown"
+    for i in range(1, len(ordered)):
+        if ordered[i][1] != ordered[i - 1][1]:
+            from_label = ordered[i - 1][0]
+            to_label = ordered[i][0]
+            name = from_label + "_" + to_label
+            before, after = ordered[i - 1][2], ordered[i][2]
+            if before[:5] != after[:5]:
+                return name + "_foreign"
+            if len(before) == len(after) == 8:
+                if before[7] != after[7]:
+                    return name + "_size"
+                if before[6] != after[6]:
+                    return name + "_mtime"
+                if before[5] != after[5]:
+                    return name + "_atime"
+                return name + "_ctime_only"
+            return name
+    return "unknown"
+
+
+def preview_original_checkpointed_learning_tree_locked(
+        writer, proof, workspace, *, config_fd, config_path, owned_root,
+        attest, inspect=probe_pending_fd, managed_terminal_record=None):
+    """Read-only original checkpoint without ACK, before native cleanup.
+
+    Requires one full ACK prefix (cycle-zero for ordinary STOPPED; a
+    qualified rollover anchor for the RUNNING managed pair), one original
+    open intent, exact P1 checkpoint, unchanged Found and managed tree.
+    This is NOT ACK authority or permission to restart the original P1.
+    An already-started rebind/delete/progress has a distinct recovery path.
+    """
+    import os
+    from auto_detect_original_history import _held
+    from auto_detect_cursor_chain import learning_cycle_checkpoint
+    from auto_detect_destination_commit import _file_identity
+    from shared_apply_seal import _project_partial_learning_tree, _project_managed_learning_tree
+
+    if (not isinstance(owned_root, Path) or not owned_root.is_absolute() or
+            set(writer.targets) != {"auto", *KNOWN_HOSTLISTS} or
+            any(writer.targets[name] != owned_root / (name + ".txt")
+                for name in KNOWN_HOSTLISTS)):
+        raise V2OriginalConfigRefused("learning_checkpoint_original_targets_required")
+
+    if managed_terminal_record is not None:
+        attest, edit, epoch, anchor = _managed_terminal_attester(managed_terminal_record, proof, config_fd)
+
+    s13_atime_pins = []  # CI read-only observation, no authorization.
+    # Every phase reads only the same active managed-YouTube inode. This is
+    # temporary one-use native evidence; normal production does no extra IO.
+    from auto_detect_original_lock_handoff import _s13_ci_diag_enabled
+    # Only mode 1 adds extra lstat phase probes. Mode 2 reports an exact
+    # fixed mismatch category from existing authenticated snapshots alone.
+    s13_diag = (_s13_ci_diag_enabled() and
+                os.environ.get("ZAPRET2_S13_C3_TYPED_DIAGNOSTIC") == "1")
+    s13_p1 = (_s13_ci_diag_enabled() and
+              os.environ.get("ZAPRET2_S13_C3_TYPED_DIAGNOSTIC") == "2")
+    s13_phases = []
+    def snapshot():
+        phases = []
+        if s13_diag:
+            s13_phases.append(phases)
+        def s13_phase(label):
+            if not s13_diag or len(phases) >= 96:
+                return
+            st = (COMMON_ACTIVE / "managed" /
+                  "hostlist-youtube.txt").lstat()
+            phases.append((label, st.st_ctime_ns, (
+                st.st_ino, st.st_mode, st.st_uid, st.st_gid, st.st_nlink,
+                st.st_atime_ns, st.st_mtime_ns, st.st_size)))
+        s13_phase("entry")
+        if sys.platform.startswith("freebsd"):
+            from voice_ipfw_adapter import require_lifecycle_lock
+            require_lifecycle_lock()
+            if managed_terminal_record is None and attest_original_stopped_learning_for_scope(attest) != proof:
+                raise V2OriginalConfigRefused("learning_checkpoint_not_stopped_owner")
+        _held(writer, proof, workspace, config_fd, config_path, attest)
+        queue = writer.queue
+        queue._verify()
+        s13_phase("queue")
+        held_fd = queue.locked_fd
+        chain = CursorChain(writer.receipts, queue)
+        tip = chain.learning_tip(proof, workspace, reclaim_unsealed=False,
+                                 _projection_targets=writer.targets,
+                                 _projection_open=True,
+                                 _managed_projection=managed_terminal_record is not None)
+        s13_phase("tip")
+        if ((tip["cycle"] != 0 and managed_terminal_record is None) or
+                tip["slot"] is None or tip["intent"] is None or
+                tip.get("debug_cut_pending") is not None or
+                len(tip["acked_plans"]) != tip["sequence"] or
+                set(queue.segments()) != _original_learning_pending_from_tip(
+                    tip, managed_terminal_record)):
+            raise V2OriginalConfigRefused("learning_checkpoint_open_history_required")
+        slot, intent = tip["slot"], tip["intent"]
+        entries = set(os.listdir(slot))
+        if "progress" in entries:
+            from auto_detect_epoch_receipts import _directory
+            _directory(slot / "progress", writer.receipts.uid)
+            if os.listdir(slot / "progress"):
+                raise V2OriginalConfigRefused("learning_checkpoint_progress_not_empty")
+            entries.remove("progress")
+        if (intent.get("kind") != "original-learning-cycle-prepared" or
+                intent.get("generation") != proof.generation or
+                intent.get("operation_id") != proof.operation_id or
+                intent.get("owner_candidate_sha256") != proof.owner_candidate_sha256 or
+                intent.get("final_args_sha256") != proof.final_args_sha256 or
+                intent.get("native_map_sha256") != proof.native_map_sha256 or
+                entries != {"intent.json", "native", "destination"}):
+            raise V2OriginalConfigRefused("learning_checkpoint_foreign_slot_state")
+        cp, cp_raw, plan = learning_cycle_checkpoint(
+            slot, intent, writer.receipts.uid, targets=writer.targets,
+            _include_plan=True)
+        s13_phase("checkpoint")
+        if plan.get("schema") != 3 or type(plan.get("live")) is not dict:
+            raise V2OriginalConfigRefused("learning_checkpoint_live_plan_required")
+        prefix = chain.attest_learning_cycle_prefix(
+            proof, workspace, slot, intent, attest=attest, inspect=inspect,
+            _s13_ci_step=s13_phase if s13_diag else None,
+            _s13_ci_fd_diag=s13_p1)
+        s13_phase("prefix")
+        if (prefix.get("source_intent_sha256") != plan["source_intent_sha256"] or
+                prefix.get("p2b_drained") is not True or
+                prefix.get("commit_authorized") is not False or
+                prefix.get("ack_authorized") is not False):
+            raise V2OriginalConfigRefused("learning_checkpoint_source_not_original")
+        for name, row in plan["writes"].items():
+            data, _ = _target(writer.targets[name], writer.receipts.uid)
+            if hashlib.sha256(data).hexdigest() != row["after"]:
+                raise V2OriginalConfigRefused("learning_checkpoint_found_postimage_changed")
+        s13_phase("found")
+        if managed_terminal_record is None:
+            projected = _project_partial_learning_tree(
+                workspace, COMMON_ACTIVE, tip["acked_plans"], plan,
+                owner=writer.receipts.uid, checkpointed=True)
+        else:
+            projected = _project_managed_learning_tree(
+                workspace, COMMON_ACTIVE, tip, owner=writer.receipts.uid,
+                edit=edit, epoch=epoch, anchor=anchor, pending=plan, checkpointed=True)
+        if projected["remaining_live"]:
+            raise V2OriginalConfigRefused("learning_checkpoint_managed_not_complete")
+        s13_phase("projection")
+        paths = list(writer.targets.values()) + [
+            COMMON_ACTIVE / "managed" / ("hostlist-" + name + ".txt")
+            for name in KNOWN_HOSTLISTS]
+        if len(set(paths)) != len(paths):
+            raise V2OriginalConfigRefused("learning_checkpoint_foreign_target_alias")
+        pins = {}
+        atimes = []
+        for path in paths:
+            data, st = _target(path, writer.receipts.uid)
+            pins[str(path)] = (_file_identity(st), hashlib.sha256(data).hexdigest())
+            atimes.append(st.st_atime_ns)
+        # CI-only metadata readback, not a second pin or modified snapshot.
+        if s13_diag or s13_p1:
+            # These atimes come from the same existing _target calls.
+            s13_atime_pins.append(tuple(atimes))
+        s13_phase("pins")
+        _held(writer, proof, workspace, config_fd, config_path, attest)
+        if (queue.locked_fd != held_fd or set(queue.segments()) !=
+                _original_learning_pending_from_tip(tip, managed_terminal_record)):
+            raise V2OriginalConfigRefused("learning_checkpoint_queue_changed")
+        if sys.platform.startswith("freebsd"):
+            require_lifecycle_lock()
+            if managed_terminal_record is None and attest_original_stopped_learning_for_scope(attest) != proof:
+                raise V2OriginalConfigRefused("learning_checkpoint_stopped_owner_changed")
+        s13_phase("return")
+        return tip, cp, cp_raw, plan, projected, pins
+
+    first = snapshot()
+    second = snapshot()
+    if second != first:
+        # Preserve the SAME fail-closed double-read test. Only a disposable
+        # one-use native VM may disambiguate a component by a static label.
+        from auto_detect_original_lock_handoff import _s13_ci_diag_enabled
+        if _s13_ci_diag_enabled():
+            category = _s13_c3_checkpoint_drift(first, second)
+            if (category == "pins_fourth_ctime" and s13_diag and
+                    len(s13_atime_pins) == 2 and
+                    all(len(x) >= 4 for x in s13_atime_pins)):
+                phase = _s13_c3_ctime_phase(s13_phases)
+                category = "learning_checkpoint_ctime_" + phase
+            elif category == "pins_fourth_ctime" and s13_p1:
+                boundary = _s13_c3_p1_ctime_boundary(
+                    getattr(writer, "_s13_c3_post_p1_pins", None),
+                    first[5], second[5], s13_atime_pins)
+                category = "learning_checkpoint_" + (
+                    boundary if boundary != "unknown" else category)
+            elif category != "unknown":
+                # Publish only namespaced, fixed source-derived categories.
+                # Raw "pins_*" must not expand the original diagnostic
+                # allowlist. Classification cannot grant ACK or retry.
+                category = "learning_checkpoint_" + category
+            raise V2OriginalConfigRefused(
+                "learning_checkpoint_projection_changed" if
+                category == "unknown" else category)
+        raise V2OriginalConfigRefused("learning_checkpoint_projection_changed")
+    tip, cp, cp_raw, _, projected, _ = first
+    return dict(tree_sha256=projected["tree_sha256"],
+                sequence=tip["sequence"],
+                previous_ack_sha256=tip["previous_ack_sha256"],
+                checkpoint_sha256=hashlib.sha256(cp_raw).hexdigest(),
+                plan_sha256=cp["plan_sha256"],
+                checkpointed=True, source_prefix_attested=True,
+                commit_authorized=False, ack_authorized=False,
+                cleanup_authorized=False, start_authorized=False)
+
+
+def preview_original_finished_learning_cleanup_locked(
+        writer, proof, workspace, *, config_fd, config_path, owned_root,
+        attest, inspect=probe_pending_fd, _partial=False, managed_terminal_record=None,
+        _inflight=None):
+    """Prove a complete original N progress batch before its missing ACK.
+
+    Source-only: no P1 replay, producer unlink, new progress, ACK or Start.
+    Partial progress requires the explicit prefix witness. A managed running
+    caller can compose this with the separately attested next-N action;
+    STOPPED and unqualified rebind remain outside that scope. A rolled history
+    is admitted only under the exact managed terminal projection.
+    """
+    import os
+    from auto_detect_original_history import _held
+    from auto_detect_cursor_chain import (
+        _learning_native_records, _learning_prefix, _load,
+        learning_cycle_checkpoint,
+    )
+    from auto_detect_destination_commit import _file_identity, HOST
+    from auto_detect_epoch_receipts import _canonical
+    from shared_apply_seal import _project_partial_learning_tree
+
+    if managed_terminal_record is not None:
+        attest, edit, epoch, anchor = _managed_terminal_attester(managed_terminal_record, proof, config_fd)
+
+    if type(_partial) is not bool:
+        raise V2OriginalConfigRefused("learning_progress_partial_mode_invalid")
+    # The managed in-flight witness may compose with this exact completed
+    # prefix. Its own snapshot validates the skipped next-N physical action.
+    # Standalone STOPPED and complete progress retain the original fence.
+    inflight_pending = set()
+    if _inflight is not None:
+        if (managed_terminal_record is None or not _partial or
+                type(_inflight) is not tuple or len(_inflight) != 4):
+            raise V2OriginalConfigRefused("learning_progress_inflight_scope_required")
+        inflight_n, inflight_action, pending_exists, has_deletion = _inflight
+        if (type(inflight_n) is not int or type(inflight_action) is not dict or
+                inflight_action.get("native_number") != inflight_n or
+                type(pending_exists) is not bool or type(has_deletion) is not bool or
+                type(inflight_action.get("pending_name")) is not str or not re.fullmatch(
+                    rf"native-{proof.generation}-{inflight_n}-[0-9a-f]{{32}}\.txt",
+                    inflight_action["pending_name"])):
+            raise V2OriginalConfigRefused("learning_progress_inflight_not_bound")
+        if pending_exists:
+            inflight_pending = {writer.queue.pending / inflight_action["pending_name"]}
+    if (not isinstance(owned_root, Path) or not owned_root.is_absolute() or
+            set(writer.targets) != {"auto", *KNOWN_HOSTLISTS} or
+            any(writer.targets[name] != owned_root / (name + ".txt")
+                for name in KNOWN_HOSTLISTS)):
+        raise V2OriginalConfigRefused("learning_progress_original_targets_required")
+
+    def snapshot():
+        if sys.platform.startswith("freebsd"):
+            from voice_ipfw_adapter import require_lifecycle_lock
+            require_lifecycle_lock()
+            if managed_terminal_record is None and attest_original_stopped_learning_for_scope(attest) != proof:
+                raise V2OriginalConfigRefused("learning_progress_not_stopped_owner")
+        _held(writer, proof, workspace, config_fd, config_path, attest)
+        queue = writer.queue
+        queue._verify()
+        original_fd = queue.locked_fd
+        chain = CursorChain(writer.receipts, queue)
+        tip = chain.learning_tip(proof, workspace, reclaim_unsealed=False,
+                                 _projection_targets=writer.targets,
+                                 _projection_open=True,
+                                 _managed_projection=managed_terminal_record is not None)
+        if ((tip["cycle"] != 0 and managed_terminal_record is None) or
+                tip["slot"] is None or tip["intent"] is None or
+                tip.get("debug_cut_pending") is not None or
+                len(tip["acked_plans"]) != tip["sequence"] or
+                (managed_terminal_record is None and
+                 set(queue.segments()) != inflight_pending)):
+            raise V2OriginalConfigRefused("learning_progress_open_history_required")
+        slot, intent = tip["slot"], tip["intent"]
+        uid = writer.receipts.uid
+        if (intent.get("kind") != "original-learning-cycle-prepared" or
+                intent.get("generation") != proof.generation or
+                intent.get("operation_id") != proof.operation_id or
+                intent.get("owner_candidate_sha256") != proof.owner_candidate_sha256 or
+                intent.get("final_args_sha256") != proof.final_args_sha256 or
+                intent.get("native_map_sha256") != proof.native_map_sha256):
+            raise V2OriginalConfigRefused("learning_progress_source_owner_changed")
+        cp, cp_raw, plan = learning_cycle_checkpoint(
+            slot, intent, uid, targets=writer.targets, _include_plan=True)
+        if plan.get("schema") != 3 or type(plan.get("live")) is not dict:
+            raise V2OriginalConfigRefused("learning_progress_original_live_plan_required")
+        source = _learning_native_records(slot / "native", intent, uid)
+        if _partial:
+            from auto_detect_epoch_receipts import _directory
+            progress_dir = slot / "progress"
+            _directory(progress_dir, uid)
+            names = set(os.listdir(progress_dir))
+            expected = {f"{n:03d}.json" for n in source}
+            ordered = [f"{n:03d}.json" for n in source]
+            if (not names or names == expected or names - expected or
+                    names != set(ordered[:len(names)])):
+                raise V2OriginalConfigRefused("learning_progress_partial_set_invalid")
+            if _inflight is not None:
+                if ordered[len(names)] != f"{inflight_n:03d}.json":
+                    raise V2OriginalConfigRefused("learning_progress_inflight_not_next")
+                observed, raw = _load(slot / f"rebind-{inflight_n:03d}.json", uid)
+                if observed != inflight_action or raw != _canonical(inflight_action):
+                    raise V2OriginalConfigRefused("learning_progress_inflight_action_changed")
+            progress = {}
+            for n in source:
+                if f"{n:03d}.json" in names:
+                    state, raw_state = _load(progress_dir / f"{n:03d}.json", uid)
+                    if raw_state != _canonical(state):
+                        raise V2OriginalConfigRefused("learning_progress_partial_record_changed")
+                    progress[n] = state
+        else:
+            progress = _learning_native_records(slot / "progress", intent, uid,
+                                                progress=True)
+        source_hash = hashlib.sha256(_canonical(intent)).hexdigest()
+        checkpoint_hash = hashlib.sha256(cp_raw).hexdigest()
+        expected_entries = {"intent.json", "native", "destination", "progress"}
+        expected_pending = set(inflight_pending)
+        finished = []
+        unprocessed = []
+        physical = []
+        for n, row in source.items():
+            state = progress.get(n)
+            baseline = {key: val for key, val in row.items() if key != "streams"}
+            retained = (managed_terminal_record is not None and
+                        type(state) is dict and
+                        type(state.get("streams")) is list and
+                        len(state["streams"]) == 2)
+            if (len(row["streams"]) != 1 or "retained_prefix" in row or
+                    (state is not None and (
+                        type(state) is not dict or
+                        set(state) != set(baseline) | {"streams"} |
+                        ({"retained_prefix"} if retained else set()) or
+                        any(state[key] != val for key, val in baseline.items()) or
+                        type(state["streams"]) is not list or
+                        len(state["streams"]) != (2 if retained else 1) or
+                        state["path"] != row["path"]))):
+                raise V2OriginalConfigRefused("learning_progress_unhandled_old_stream")
+            end = row["streams"][0]["end"]
+            original_stream = row["streams"][0]
+            path = Path(row["path"])
+            if _inflight is not None and n == inflight_n:
+                if state is not None:
+                    raise V2OriginalConfigRefused("learning_progress_inflight_already_done")
+                expected_entries.add(f"rebind-{n:03d}.json")
+                if has_deletion:
+                    expected_entries.add(f"delete-{n:03d}.json")
+                unprocessed.append(n)
+                continue
+            st, data, _ = _native_rebind_stable_snapshot(
+                path, uid, queue.writer_gid, allowed_links=(1,))
+            if inspect(path, st.st_dev, st.st_ino, owner=proof.owner,
+                       writer_gid=queue.writer_gid) is not FDState.DRAINED:
+                raise V2OriginalConfigRefused("learning_progress_native_not_drained")
+            action_file = slot / f"rebind-{n:03d}.json"
+            deletion_file = slot / f"delete-{n:03d}.json"
+            if state is None:
+                if (not _partial or action_file.exists() or action_file.is_symlink() or
+                        deletion_file.exists() or deletion_file.is_symlink()):
+                    raise V2OriginalConfigRefused("learning_progress_uncommitted_action")
+                _learning_prefix(end, st, data)
+                if (len(data) != original_stream["snapshot_size"] or
+                        hashlib.sha256(data).hexdigest() !=
+                        original_stream["snapshot_sha256"]):
+                    raise V2OriginalConfigRefused("learning_progress_unprocessed_N_changed")
+                unprocessed.append(n)
+                physical.append((n, st.st_dev, st.st_ino, _file_identity(st),
+                                 hashlib.sha256(data).hexdigest()))
+                continue
+            if action_file.exists() or action_file.is_symlink():
+                expected_entries.add(action_file.name)
+                if not retained:
+                    expected_entries.add(deletion_file.name)
+                action, action_raw = _load(action_file, uid)
+                identity = hashlib.sha256(_canonical(dict(
+                    source=source_hash, native=n,
+                    size=action.get("size"), sha256=action.get("sha256"),
+                ))).hexdigest()[:32]
+                required = {"schema", "native_number", "path",
+                            "source_intent_sha256", "checkpoint_sha256",
+                            "device", "inode", "size", "sha256", "remove",
+                            "replacement_size", "replacement_sha256", "pending_name"}
+                remove = action.get("remove")
+                if (set(action) != required or action_raw != _canonical(action) or
+                        action["schema"] != 3 or action["native_number"] != n or
+                        action["path"] != str(path) or
+                        action["source_intent_sha256"] != source_hash or
+                        action["checkpoint_sha256"] != checkpoint_hash or
+                        (action["device"], action["inode"]) !=
+                        (end["device"], end["inode"]) or
+                        action["size"] != original_stream["snapshot_size"] or
+                        action["sha256"] != original_stream["snapshot_sha256"] or
+                        action["size"] < end["offset"] or
+                        type(action["replacement_size"]) is not int or
+                        not 0 <= action["replacement_size"] < action["size"] or
+                        not isinstance(remove, list) or
+                        not 1 <= len(remove) <= 32 or
+                        remove != sorted(set(remove)) or
+                        any(type(host) is not str or not HOST.fullmatch(host)
+                            for host in remove) or
+                        type(action["replacement_sha256"]) is not str or
+                        not re.fullmatch(r"[0-9a-f]{64}", action["replacement_sha256"]) or
+                        action["pending_name"] !=
+                        f"native-{proof.generation}-{n}-{identity}.txt"):
+                    raise V2OriginalConfigRefused("learning_progress_rebind_changed")
+                old = dict(path=str(queue.pending / action["pending_name"]),
+                           device=action["device"], inode=action["inode"],
+                           offset=action["size"], prefix_sha256=action["sha256"])
+                old_path = queue.pending / action["pending_name"]
+                if retained:
+                    if (deletion_file.exists() or deletion_file.is_symlink() or
+                            state["retained_prefix"] != dict(size=action["size"], sha256=action["sha256"]) or
+                            state["streams"][1] != old or old_path in expected_pending):
+                        raise V2OriginalConfigRefused("learning_progress_retained_receipt_changed")
+                    old_st, old_data, _ = _native_rebind_stable_snapshot(
+                        old_path, uid, queue.writer_gid, allowed_links=(1,))
+                    _learning_prefix(old, old_st, old_data)
+                    old_image = old_data[:action["size"]]
+                    replacement = b"".join(line for line in old_image.splitlines(keepends=True)
+                        if line[:-1].decode("ascii") not in set(remove))
+                    if ((len(replacement), hashlib.sha256(replacement).hexdigest()) !=
+                            (action["replacement_size"], action["replacement_sha256"]) or
+                            inspect(old_path, old_st.st_dev, old_st.st_ino,
+                                    owner=proof.owner, writer_gid=queue.writer_gid) is not FDState.DRAINED):
+                        raise V2OriginalConfigRefused("learning_progress_retained_source_changed")
+                    expected_pending.add(old_path)
+                    physical.append((str(old_path), old_st.st_dev, old_st.st_ino,
+                                     _file_identity(old_st), hashlib.sha256(old_data).hexdigest()))
+                else:
+                    deletion, deletion_raw = _load(deletion_file, uid)
+                    expected_del = dict(schema=3, source_intent_sha256=source_hash,
+                                        checkpoint_sha256=checkpoint_hash, cursor=old)
+                    if (deletion != expected_del or
+                            deletion_raw != _canonical(expected_del) or
+                            old_path.exists() or old_path.is_symlink()):
+                        raise V2OriginalConfigRefused("learning_progress_unretired_old_inode")
+                expected_live = dict(path=str(path), device=st.st_dev,
+                                     inode=st.st_ino,
+                                     offset=action["replacement_size"],
+                                     prefix_sha256=action["replacement_sha256"])
+                if ((st.st_dev, st.st_ino) == (action["device"], action["inode"]) or
+                        len(data) != action["replacement_size"] or
+                        hashlib.sha256(data).hexdigest() != action["replacement_sha256"] or
+                        state["streams"] != ([expected_live, old] if retained else [expected_live])):
+                    raise V2OriginalConfigRefused("learning_progress_replacement_changed")
+                if not retained:
+                    finished.append(n)
+            else:
+                if retained or deletion_file.exists() or deletion_file.is_symlink():
+                    raise V2OriginalConfigRefused("learning_progress_orphan_delete")
+                _learning_prefix(end, st, data)
+                if state["streams"] != [end]:
+                    raise V2OriginalConfigRefused("learning_progress_unmodified_N_changed")
+            physical.append((n, st.st_dev, st.st_ino, _file_identity(st),
+                             hashlib.sha256(data).hexdigest()))
+        if set(os.listdir(slot)) != expected_entries:
+            raise V2OriginalConfigRefused("learning_progress_foreign_receipt")
+        debug_end = intent["debug"]["end"]
+        st, data, _ = _native_rebind_stable_snapshot(
+            Path(debug_end["path"]), uid, queue.writer_gid, allowed_links=(1,))
+        _learning_prefix(debug_end, st, data)
+        if inspect(Path(debug_end["path"]), st.st_dev, st.st_ino,
+                   owner=proof.owner, writer_gid=queue.writer_gid) is not FDState.DRAINED:
+            raise V2OriginalConfigRefused("learning_progress_debug_busy")
+        physical.append(("debug", st.st_dev, st.st_ino, _file_identity(st),
+                         hashlib.sha256(data).hexdigest()))
+        for name, item in plan["writes"].items():
+            content, _ = _target(writer.targets[name], uid)
+            if hashlib.sha256(content).hexdigest() != item["after"]:
+                raise V2OriginalConfigRefused("learning_progress_found_postimage_changed")
+        if managed_terminal_record is None:
+            projected = _project_partial_learning_tree(
+                workspace, COMMON_ACTIVE, tip["acked_plans"], plan,
+                owner=uid, checkpointed=True)
+        else:
+            from shared_apply_seal import _project_managed_learning_tree
+            projected = _project_managed_learning_tree(
+                workspace, COMMON_ACTIVE, tip, owner=uid, edit=edit,
+                epoch=epoch, anchor=anchor, pending=plan, checkpointed=True)
+        if projected["remaining_live"]:
+            raise V2OriginalConfigRefused("learning_progress_managed_incomplete")
+        paths = list(writer.targets.values()) + [
+            COMMON_ACTIVE / "managed" / ("hostlist-" + name + ".txt")
+            for name in KNOWN_HOSTLISTS]
+        pins = []
+        for path in paths:
+            content, stat_result = _target(path, uid)
+            pins.append((str(path), _file_identity(stat_result),
+                         hashlib.sha256(content).hexdigest()))
+        _held(writer, proof, workspace, config_fd, config_path, attest)
+        if queue.locked_fd != original_fd or set(queue.segments()) != expected_pending:
+            raise V2OriginalConfigRefused("learning_progress_queue_changed")
+        if sys.platform.startswith("freebsd"):
+            require_lifecycle_lock()
+            if managed_terminal_record is None and attest_original_stopped_learning_for_scope(attest) != proof:
+                raise V2OriginalConfigRefused("learning_progress_stopped_owner_changed")
+        return (tip, cp, cp_raw, progress, projected, tuple(physical),
+                tuple(pins), tuple(finished), tuple(unprocessed))
+
+    first = snapshot()
+    if snapshot() != first:
+        raise V2OriginalConfigRefused("learning_progress_state_raced")
+    if _inflight is not None:
+        # Include all completed/untouched N and destination pins in the
+        # composed witness; compare these again in the outer snapshot.
+        return first
+    tip, cp, cp_raw, progress, projected, _, _, finished, unprocessed = first
+    return dict(tree_sha256=projected["tree_sha256"],
+                sequence=tip["sequence"],
+                previous_ack_sha256=tip["previous_ack_sha256"],
+                checkpoint_sha256=hashlib.sha256(cp_raw).hexdigest(),
+                plan_sha256=cp["plan_sha256"],
+                retired_native_numbers=finished,
+                progressed_native_numbers=tuple(progress),
+                remaining_native_numbers=unprocessed,
+                progress_complete=not _partial,
+                commit_authorized=False, ack_authorized=False,
+                cleanup_authorized=False, start_authorized=False)
+
+
+def preview_original_partial_learning_cleanup_locked(
+        writer, proof, workspace, *, config_fd, config_path, owned_root,
+        attest, inspect=probe_pending_fd, managed_terminal_record=None):
+    """Read-only completed N prefix with unchanged unprocessed native suffix.
+
+    Does not authorize an original ACK, resume, cleanup or Start. Refuse an
+    action begun on any unprocessed N, retained pending and mixed histories.
+    """
+    return preview_original_finished_learning_cleanup_locked(
+        writer, proof, workspace, config_fd=config_fd,
+        config_path=config_path, owned_root=owned_root,
+        attest=attest, inspect=inspect, _partial=True,
+        managed_terminal_record=managed_terminal_record)
+
+
+def preview_original_inflight_learning_rebind_locked(
+        writer, proof, workspace, *, config_fd, config_path, owned_root,
+        manual_hostlists, global_exclude, attest, inspect=probe_pending_fd,
+        psl=None, _deleted=False, managed_terminal_record=None):
+    """Read-only first-N rebind proof, including bound post-unlink receipt.
+
+    A prepared action, pre-replace hardlink, detached old inode, or bound
+    delete intent is evidence only. Neither checkpoint nor this observation
+    grants P1 reexecution, cleanup, physical ACK or Start. A deleted old
+    inode without progress requires the explicit bound-delete witness.
+    The managed pair may qualify the next-N action after a separately
+    verified completed prefix; ordinary STOPPED remains first-N only.
+    Rollover requires the managed projection.
+    """
+    import os
+    from auto_detect_original_history import _held
+    from auto_detect_cursor_chain import (
+        _learning_native_records, _learning_prefix, _load,
+        learning_cycle_checkpoint,
+    )
+    from auto_detect_destination_commit import _file_identity, HOST
+    from auto_detect_epoch_receipts import _canonical
+    from shared_apply_seal import _project_partial_learning_tree
+
+    if managed_terminal_record is not None:
+        attest, edit, epoch, anchor = _managed_terminal_attester(managed_terminal_record, proof, config_fd)
+
+    if type(_deleted) is not bool:
+        raise V2OriginalConfigRefused("learning_inflight_invalid_retirement_mode")
+    if (not isinstance(owned_root, Path) or not owned_root.is_absolute() or
+            set(writer.targets) != {"auto", *KNOWN_HOSTLISTS} or
+            any(writer.targets[name] != owned_root / (name + ".txt")
+                for name in KNOWN_HOSTLISTS) or
+            not isinstance(manual_hostlists, dict) or
+            set(manual_hostlists) != set(KNOWN_HOSTLISTS) or
+            type(global_exclude) is not str):
+        raise V2OriginalConfigRefused("learning_inflight_original_targets_required")
+
+    def snapshot():
+        if sys.platform.startswith("freebsd"):
+            from voice_ipfw_adapter import require_lifecycle_lock
+            require_lifecycle_lock()
+            if managed_terminal_record is None and attest_original_stopped_learning_for_scope(attest) != proof:
+                raise V2OriginalConfigRefused("learning_inflight_not_stopped_owner")
+        _held(writer, proof, workspace, config_fd, config_path, attest)
+        queue = writer.queue
+        queue._verify()
+        fd = queue.locked_fd
+        chain = CursorChain(writer.receipts, queue)
+        tip = chain.learning_tip(proof, workspace, reclaim_unsealed=False,
+                                 _projection_targets=writer.targets,
+                                 _projection_open=True,
+                                 _managed_projection=managed_terminal_record is not None)
+        if ((tip["cycle"] != 0 and managed_terminal_record is None) or
+                tip["slot"] is None or tip["intent"] is None or
+                tip.get("debug_cut_pending") is not None or
+                len(tip["acked_plans"]) != tip["sequence"]):
+            raise V2OriginalConfigRefused("learning_inflight_open_history_required")
+        slot, intent = tip["slot"], tip["intent"]
+        uid = writer.receipts.uid
+        if (intent.get("kind") != "original-learning-cycle-prepared" or
+                intent.get("generation") != proof.generation or
+                intent.get("operation_id") != proof.operation_id or
+                intent.get("owner_candidate_sha256") != proof.owner_candidate_sha256 or
+                intent.get("final_args_sha256") != proof.final_args_sha256 or
+                intent.get("native_map_sha256") != proof.native_map_sha256):
+            raise V2OriginalConfigRefused("learning_inflight_source_owner_changed")
+        cp, cp_raw, plan = learning_cycle_checkpoint(
+            slot, intent, uid, targets=writer.targets, _include_plan=True)
+        if plan.get("schema") != 3 or type(plan.get("live")) is not dict:
+            raise V2OriginalConfigRefused("learning_inflight_live_plan_required")
+        source = _learning_native_records(slot / "native", intent, uid)
+        if not source:
+            raise V2OriginalConfigRefused("learning_inflight_no_native_source")
+        from auto_detect_epoch_receipts import _directory
+        _directory(slot / "progress", uid)
+        progress_names = set(os.listdir(slot / "progress"))
+        completed = ()
+        if managed_terminal_record is not None and progress_names:
+            ordered = list(source)
+            completed = tuple(ordered[:len(progress_names)])
+            if (len(completed) >= len(ordered) or
+                    progress_names != {f"{n:03d}.json" for n in completed}):
+                raise V2OriginalConfigRefused("learning_inflight_progress_not_prefix")
+        first_n = list(source)[len(completed)]
+        action_file = slot / f"rebind-{first_n:03d}.json"
+        action, action_raw = _load(action_file, uid)
+        if (action_raw != _canonical(action) or type(action) is not dict):
+            raise V2OriginalConfigRefused("learning_inflight_action_not_canonical")
+        stream = source[first_n]["streams"]
+        if len(stream) != 1 or "retained_prefix" in source[first_n]:
+            raise V2OriginalConfigRefused("learning_inflight_old_stream_unqualified")
+        end = stream[0]["end"]
+        required = {"schema", "native_number", "path",
+                    "source_intent_sha256", "checkpoint_sha256",
+                    "device", "inode", "size", "sha256", "remove",
+                    "replacement_size", "replacement_sha256", "pending_name"}
+        removal = action.get("remove")
+        intent_hash = hashlib.sha256(_canonical(intent)).hexdigest()
+        cp_hash = hashlib.sha256(cp_raw).hexdigest()
+        if (set(action) != required or action.get("schema") != 3 or
+                action.get("native_number") != first_n or
+                action.get("path") != source[first_n]["path"] or
+                action.get("source_intent_sha256") != intent_hash or
+                action.get("checkpoint_sha256") != cp_hash or
+                (action.get("device"), action.get("inode")) !=
+                (end["device"], end["inode"]) or
+                action.get("size") != stream[0]["snapshot_size"] or
+                action.get("sha256") != stream[0]["snapshot_sha256"] or
+                type(action.get("size")) is not int or
+                action["size"] < end["offset"] or
+                type(action.get("replacement_size")) is not int or
+                not 0 <= action["replacement_size"] < action["size"] or
+                type(action.get("replacement_sha256")) is not str or
+                not re.fullmatch(r"[0-9a-f]{64}", action["replacement_sha256"]) or
+                type(removal) is not list or not 1 <= len(removal) <= 32 or
+                removal != sorted(set(removal)) or
+                any(type(host) is not str or not HOST.fullmatch(host)
+                    for host in removal)):
+            raise V2OriginalConfigRefused("learning_inflight_action_not_original")
+        expected_id = hashlib.sha256(_canonical(dict(
+            source=intent_hash, native=first_n,
+            size=action["size"], sha256=action["sha256"]))).hexdigest()[:32]
+        if action["pending_name"] != (
+                f"native-{proof.generation}-{first_n}-{expected_id}.txt"):
+            raise V2OriginalConfigRefused("learning_inflight_pending_not_bound")
+        pending_path = queue.pending / action["pending_name"]
+        pending_exists = pending_path.exists() or pending_path.is_symlink()
+        selected = set(queue.segments())
+        expected_inflight = {pending_path} if pending_exists else set()
+        # Completed managed N may retain an old stream. The composed
+        # progress witness below proves the entire pending set, including
+        # this next-N action. Ordinary first-N scope remains exact here.
+        if (not expected_inflight <= selected or
+                (not completed and selected != expected_inflight)):
+            raise V2OriginalConfigRefused("learning_inflight_foreign_pending")
+        path = Path(source[first_n]["path"])
+        live_st, live_data, live_pin = _native_rebind_stable_snapshot(
+            path, uid, queue.writer_gid, allowed_links=(1, 2))
+        deletion_file = slot / f"delete-{first_n:03d}.json"
+        has_deletion = deletion_file.exists() or deletion_file.is_symlink()
+        old_retired = (not pending_exists and
+                       (live_st.st_dev, live_st.st_ino) !=
+                       (action["device"], action["inode"]))
+        if old_retired and (not _deleted or not has_deletion):
+            raise V2OriginalConfigRefused("learning_inflight_unqualified_old_absence")
+        old_st, old_data, old_pin = live_st, live_data, live_pin
+        if pending_exists:
+            old_st, old_data, old_pin = _native_rebind_stable_snapshot(
+                pending_path, uid, queue.writer_gid, allowed_links=(1, 2))
+        if not old_retired:
+            # A RUNNING producer can append to the detached original inode.
+            # The sealed prefix is unchanged; the original completer retains
+            # the suffix rather than treating it as consumed by this ACK.
+            retained_append = (managed_terminal_record is not None and pending_exists and
+                (live_st.st_dev, live_st.st_ino) != (action["device"], action["inode"]))
+            old_image = old_data[:action["size"]] if retained_append else old_data
+            if ((old_st.st_dev, old_st.st_ino) !=
+                    (action["device"], action["inode"]) or
+                    len(old_image) != action["size"] or
+                    hashlib.sha256(old_image).hexdigest() != action["sha256"]):
+                raise V2OriginalConfigRefused("learning_inflight_old_preimage_changed")
+            _learning_prefix(end, old_st, old_data)
+            eligible = _learning_safe_native_hosts(
+                writer, proof, source[first_n], old_image, owned_root=owned_root,
+                manual_hostlists=manual_hostlists, global_exclude=global_exclude,
+                psl=psl)
+            if removal != sorted(eligible)[:32]:
+                raise V2OriginalConfigRefused("learning_inflight_p1_cleanup_changed")
+            replacement = b"".join(line for line in old_image.splitlines(keepends=True)
+                                   if line[:-1].decode("ascii") not in set(removal))
+            if (len(replacement) != action["replacement_size"] or
+                    hashlib.sha256(replacement).hexdigest() !=
+                    action["replacement_sha256"]):
+                raise V2OriginalConfigRefused("learning_inflight_replacement_changed")
+        else:
+            # The old bytes were physically deleted by the ORIGINAL queue.
+            # Reattest every removed host against the CURRENT original P1
+            # routing, manual and exclusion sources. _learning_safe_native_hosts
+            # independently refuses when manual+owned no longer compose the
+            # actual managed HOSTLISTs; never accept Config drift as a proof.
+            proposed = b"".join((host + "\n").encode("ascii") for host in removal)
+            eligible_now = _learning_safe_native_hosts(
+                writer, proof, source[first_n], proposed,
+                owned_root=owned_root, manual_hostlists=manual_hostlists,
+                global_exclude=global_exclude, psl=psl)
+            if set(removal) - eligible_now:
+                raise V2OriginalConfigRefused(
+                    "learning_inflight_post_unlink_policy_changed")
+        # An unlinked old inode cannot be reread. Require its original
+        # source snapshot, immutable rebind record and canonical delete
+        # intent, but DO NOT infer an independent physical ACK permission.
+        if (live_st.st_dev, live_st.st_ino) == (
+                action["device"], action["inode"]):
+            if (has_deletion or live_data != old_data or
+                    (pending_exists and
+                     (live_st.st_nlink != 2 or old_st.st_nlink != 2)) or
+                    (not pending_exists and live_st.st_nlink != 1)):
+                raise V2OriginalConfigRefused("learning_inflight_pre_replace_changed")
+            phase = "linked-unreplaced" if pending_exists else "action-prepared"
+        else:
+            if (live_st.st_nlink != 1 or
+                    (not old_retired and (not pending_exists or
+                                         old_st.st_nlink != 1)) or
+                    len(live_data) != action["replacement_size"] or
+                    hashlib.sha256(live_data).hexdigest() !=
+                    action["replacement_sha256"]):
+                raise V2OriginalConfigRefused("learning_inflight_detached_old_absent")
+            phase = ("deleted-before-progress" if old_retired else
+                     "delete-intent" if has_deletion else "replaced-retained")
+        if _deleted and phase != "deleted-before-progress":
+            raise V2OriginalConfigRefused("learning_inflight_retirement_phase_mismatch")
+        expected_entries = {"intent.json", "native", "destination",
+                            "progress", action_file.name}
+        if has_deletion:
+            old = dict(path=str(pending_path), device=action["device"],
+                       inode=action["inode"], offset=action["size"],
+                       prefix_sha256=action["sha256"])
+            expected = dict(schema=3, source_intent_sha256=intent_hash,
+                            checkpoint_sha256=cp_hash, cursor=old)
+            deletion, raw = _load(deletion_file, uid)
+            if deletion != expected or raw != _canonical(expected):
+                raise V2OriginalConfigRefused("learning_inflight_delete_not_original")
+            expected_entries.add(deletion_file.name)
+        mixed_progress = None
+        if completed:
+            mixed_progress = preview_original_finished_learning_cleanup_locked(
+                writer, proof, workspace, config_fd=config_fd, config_path=config_path,
+                owned_root=owned_root, attest=attest, inspect=inspect, _partial=True,
+                managed_terminal_record=managed_terminal_record,
+                _inflight=(first_n, action, pending_exists, has_deletion))
+        elif os.listdir(slot / "progress") or set(os.listdir(slot)) != expected_entries:
+            raise V2OriginalConfigRefused("learning_inflight_progress_or_foreign_receipt")
+        native_pins = [(str(path), live_pin, hashlib.sha256(live_data).hexdigest())]
+        if pending_exists:
+            native_pins.append((str(pending_path), old_pin,
+                                hashlib.sha256(old_data).hexdigest()))
+        for n, row in source.items():
+            if n == first_n or n in completed:
+                continue
+            if (len(row["streams"]) != 1 or
+                    "retained_prefix" in row):
+                raise V2OriginalConfigRefused("learning_inflight_other_old_stream")
+            st, data, pin = _native_rebind_stable_snapshot(
+                Path(row["path"]), uid, queue.writer_gid, allowed_links=(1,))
+            cut = row["streams"][0]["end"]
+            _learning_prefix(cut, st, data)
+            if (len(data) != row["streams"][0]["snapshot_size"] or
+                    hashlib.sha256(data).hexdigest() !=
+                    row["streams"][0]["snapshot_sha256"]):
+                raise V2OriginalConfigRefused("learning_inflight_other_N_changed")
+            native_pins.append((row["path"], pin, hashlib.sha256(data).hexdigest()))
+            if inspect(Path(row["path"]), st.st_dev, st.st_ino,
+                       owner=proof.owner, writer_gid=queue.writer_gid) is not FDState.DRAINED:
+                raise V2OriginalConfigRefused("learning_inflight_other_N_busy")
+        dc = intent["debug"]["end"]
+        debug_path = Path(dc["path"])
+        st, data, pin = _native_rebind_stable_snapshot(
+            debug_path, uid, queue.writer_gid, allowed_links=(1,))
+        _learning_prefix(dc, st, data)
+        native_pins.append((str(debug_path), pin, hashlib.sha256(data).hexdigest()))
+        for checked, stat_result in ((path, live_st),
+                                     (pending_path, old_st) if pending_exists
+                                     else (path, live_st),
+                                     (debug_path, st)):
+            if inspect(checked, stat_result.st_dev, stat_result.st_ino,
+                       owner=proof.owner, writer_gid=queue.writer_gid) is not FDState.DRAINED:
+                raise V2OriginalConfigRefused("learning_inflight_native_busy")
+        for name, item in plan["writes"].items():
+            content, _ = _target(writer.targets[name], uid)
+            if hashlib.sha256(content).hexdigest() != item["after"]:
+                raise V2OriginalConfigRefused("learning_inflight_found_postimage_changed")
+        if managed_terminal_record is None:
+            projected = _project_partial_learning_tree(
+                workspace, COMMON_ACTIVE, tip["acked_plans"], plan,
+                owner=uid, checkpointed=True)
+        else:
+            from shared_apply_seal import _project_managed_learning_tree
+            projected = _project_managed_learning_tree(
+                workspace, COMMON_ACTIVE, tip, owner=uid, edit=edit,
+                epoch=epoch, anchor=anchor, pending=plan, checkpointed=True)
+        if projected["remaining_live"]:
+            raise V2OriginalConfigRefused("learning_inflight_managed_not_complete")
+        from auto_detect_destination_commit import _file_identity
+        target_pins = []
+        for target in list(writer.targets.values()) + [
+                COMMON_ACTIVE / "managed" / ("hostlist-" + name + ".txt")
+                for name in KNOWN_HOSTLISTS]:
+            content, target_st = _target(target, uid)
+            target_pins.append((str(target), _file_identity(target_st),
+                                hashlib.sha256(content).hexdigest()))
+        _held(writer, proof, workspace, config_fd, config_path, attest)
+        if queue.locked_fd != fd or set(queue.segments()) != selected:
+            raise V2OriginalConfigRefused("learning_inflight_queue_raced")
+        if sys.platform.startswith("freebsd"):
+            require_lifecycle_lock()
+            if managed_terminal_record is None and attest_original_stopped_learning_for_scope(attest) != proof:
+                raise V2OriginalConfigRefused("learning_inflight_stopped_owner_raced")
+        return (tip, cp, cp_raw, action, phase, projected,
+                tuple(native_pins), tuple(target_pins), mixed_progress)
+
+    first = snapshot()
+    if snapshot() != first:
+        raise V2OriginalConfigRefused("learning_inflight_physical_race")
+    tip, cp, cp_raw, action, phase, projected, _, _, _ = first
+    return dict(tree_sha256=projected["tree_sha256"],
+                sequence=tip["sequence"],
+                previous_ack_sha256=tip["previous_ack_sha256"],
+                checkpoint_sha256=hashlib.sha256(cp_raw).hexdigest(),
+                plan_sha256=cp["plan_sha256"],
+                native_number=action["native_number"], phase=phase,
+                old_inode_retained=phase in (
+                    "linked-unreplaced", "replaced-retained", "delete-intent"),
+                missing_old_proven_by_delete_receipt=(phase == "deleted-before-progress"),
+                commit_authorized=False, ack_authorized=False,
+                cleanup_authorized=False, start_authorized=False)
+
+
+def preview_original_post_unlink_learning_rebind_locked(
+        writer, proof, workspace, *, config_fd, config_path, owned_root,
+        manual_hostlists, global_exclude, attest, inspect=probe_pending_fd,
+        psl=None, managed_terminal_record=None):
+    """Read-only original unlink-before-progress: receipt, not live old bytes.
+
+    No independent authorization for ACK, cleanup, Start or a second writer.
+    """
+    return preview_original_inflight_learning_rebind_locked(
+        writer, proof, workspace, config_fd=config_fd,
+        config_path=config_path, owned_root=owned_root,
+        manual_hostlists=manual_hostlists, global_exclude=global_exclude,
+        attest=attest, inspect=inspect, psl=psl, _deleted=True,
+        managed_terminal_record=managed_terminal_record)
+
+
+def _preflight_original_stopped_learning_resume_locked(
+        writer, proof, workspace, *, config_fd, config_path, owned_root,
+        manual_hostlists, global_exclude, attest, inspect, psl):
+    """Stop-only, read-only safety gate BEFORE original P1 or physical ACK.
+
+    Route only qualified old P1/checkpoint, progress, and first-N rebind
+    states to their original read-only witnesses. Ambiguous progress and
+    mixed/multi-N rebind remain a refusal. No separate writer or journal.
+    """
+    import os
+    from auto_detect_original_history import _held
+
+    _held(writer, proof, workspace, config_fd, config_path, attest)
+    chain = CursorChain(writer.receipts, writer.queue)
+    tip = chain.learning_tip(
+        proof, workspace, reclaim_unsealed=False,
+        _projection_targets=writer.targets, _projection_open=True)
+    if tip["cycle"] != 0 or tip.get("debug_cut_pending") is not None:
+        raise V2OriginalConfigRefused("learning_stopped_preflight_unsupported_history")
+    if tip["intent"] is None:
+        preview_original_acked_learning_tree_locked(
+            writer, proof, workspace, config_fd=config_fd,
+            config_path=config_path, attest=attest)
+        return "complete-ack-prefix"
+    slot = tip["slot"]
+    if slot is None:
+        raise V2OriginalConfigRefused("learning_stopped_preflight_missing_slot")
+    destination = slot / "destination"
+    cp = destination / "checkpoint.json"
+    if not cp.exists() and not cp.is_symlink():
+        plan = destination / "plan.json"
+        if plan.exists() or plan.is_symlink():
+            preview_original_partial_learning_tree_locked(
+                writer, proof, workspace, config_fd=config_fd,
+                config_path=config_path, owned_root=owned_root,
+                manual_hostlists=manual_hostlists,
+                global_exclude=global_exclude, attest=attest,
+                inspect=inspect, psl=psl)
+            return "partial-p1"
+        # An original prepared intent without any P1 destination effects
+        # is still handled by the existing original source/Config CAS.
+        if set(os.listdir(slot)) != {"intent.json", "native"}:
+            raise V2OriginalConfigRefused("learning_stopped_preflight_unsealed_effect")
+        from shared_apply_seal import _project_acked_learning_tree
+        _project_acked_learning_tree(
+            workspace, COMMON_ACTIVE, tip["acked_plans"], owner=writer.receipts.uid)
+        if (chain.learning_tip(
+                proof, workspace, reclaim_unsealed=False,
+                _projection_targets=writer.targets, _projection_open=True) != tip):
+            raise V2OriginalConfigRefused("learning_stopped_preflight_prepared_raced")
+        _held(writer, proof, workspace, config_fd, config_path, attest)
+        return "prepared-intent"
+    return _preflight_original_checkpoint_cleanup_locked(
+        writer, proof, workspace, tip, config_fd=config_fd,
+        config_path=config_path, owned_root=owned_root,
+        manual_hostlists=manual_hostlists, global_exclude=global_exclude,
+        attest=attest, inspect=inspect, psl=psl)
+
+
+def _preflight_original_checkpoint_cleanup_locked(
+        writer, proof, workspace, tip, *, config_fd, config_path, owned_root,
+        manual_hostlists, global_exclude, attest, inspect, psl,
+        managed_terminal_record=None):
+    """Select only the existing read-only physical checkpoint witnesses."""
+    import os
+    from auto_detect_epoch_receipts import _directory
+    slot = tip["slot"]
+    destination = slot / "destination"
+    # Only original checkpoint validation may authorize the next state.
+    if not destination.is_dir():
+        raise V2OriginalConfigRefused("learning_stopped_preflight_missing_destination")
+    progress_dir = slot / "progress"
+    if progress_dir.exists() or progress_dir.is_symlink():
+        _directory(progress_dir, writer.receipts.uid)
+        progress_names = set(os.listdir(progress_dir))
+        native_numbers = tip["intent"]["native_numbers"]
+        first_n = native_numbers[0]
+        if progress_names:
+            native = {f"{n:03d}.json" for n in native_numbers}
+            if not progress_names <= native:
+                raise V2OriginalConfigRefused("learning_stopped_preflight_foreign_progress")
+            mixed = False
+            if managed_terminal_record is not None and progress_names != native:
+                count = len(progress_names)
+                if progress_names != {f"{n:03d}.json" for n in native_numbers[:count]}:
+                    raise V2OriginalConfigRefused("learning_progress_partial_set_invalid")
+                first_n = native_numbers[count]
+                next_action = slot / f"rebind-{first_n:03d}.json"
+                mixed = next_action.exists() or next_action.is_symlink()
+            if not mixed:
+                checker = (preview_original_finished_learning_cleanup_locked
+                           if progress_names == native else
+                           preview_original_partial_learning_cleanup_locked)
+                checker(writer, proof, workspace, config_fd=config_fd,
+                        config_path=config_path, owned_root=owned_root,
+                        attest=attest, inspect=inspect,
+                        managed_terminal_record=managed_terminal_record)
+                return "progress"
+        # First or next in-flight action: the composed managed witness
+        # verifies the completed prefix and all remaining untouched N.
+        action = slot / f"rebind-{first_n:03d}.json"
+        if not action.exists() and not action.is_symlink():
+            preview_original_checkpointed_learning_tree_locked(
+                writer, proof, workspace, config_fd=config_fd,
+                config_path=config_path, owned_root=owned_root,
+                attest=attest, inspect=inspect,
+                managed_terminal_record=managed_terminal_record)
+            return "empty-progress-before-first-action"
+        from auto_detect_cursor_chain import _load
+        original_action, _ = _load(action, writer.receipts.uid)
+        pending_name = original_action.get("pending_name")
+        if (type(pending_name) is not str or not re.fullmatch(
+                rf"native-{proof.generation}-{first_n}-[0-9a-f]{{32}}\.txt", pending_name)):
+            raise V2OriginalConfigRefused("learning_checkpoint_pending_not_bound")
+        pending = writer.queue.pending / pending_name
+        native_live = writer.queue.root / (
+            f"learning-{proof.generation}-{first_n}.txt")
+        from auto_detect_queue import _stat_regular
+        st = _stat_regular(native_live, writer.receipts.uid,
+                           writer_gid=writer.queue.writer_gid)
+        missing_old = ((st.st_dev, st.st_ino) !=
+                       (original_action.get("device"), original_action.get("inode"))
+                       and not pending.exists() and not pending.is_symlink())
+        checker = (preview_original_post_unlink_learning_rebind_locked
+                   if missing_old else preview_original_inflight_learning_rebind_locked)
+        checker(writer, proof, workspace, config_fd=config_fd,
+                config_path=config_path, owned_root=owned_root,
+                manual_hostlists=manual_hostlists,
+                global_exclude=global_exclude, attest=attest,
+                inspect=inspect, psl=psl,
+                managed_terminal_record=managed_terminal_record)
+        return "rebind"
+    preview_original_checkpointed_learning_tree_locked(
+        writer, proof, workspace, config_fd=config_fd,
+        config_path=config_path, owned_root=owned_root,
+        attest=attest, inspect=inspect,
+        managed_terminal_record=managed_terminal_record)
+    return "checkpoint"
+
+
+def _preflight_original_managed_learning_open_locked(
+        writer, proof, workspace, *, config_fd, config_path, owned_root,
+        manual_hostlists, global_exclude, attest, inspect, psl,
+        managed_terminal_record):
+    """Use the original slot, never a new intent or plan to recover an open P1.
+
+    Covers sealed intent, partial destination and original checkpointed
+    native cleanup through the existing physical witnesses.
+    No mutations or independent lifecycle authority here.
+    """
+    import os
+    from auto_detect_original_history import _held
+    from shared_apply_seal import _project_managed_learning_tree
+    attest, edit, epoch, anchor = _managed_terminal_attester(managed_terminal_record, proof, config_fd)
+    chain = CursorChain(writer.receipts, writer.queue)
+    def snapshot():
+        if sys.platform.startswith("freebsd"):
+            from voice_ipfw_adapter import require_lifecycle_lock
+            require_lifecycle_lock()
+        _held(writer, proof, workspace, config_fd, config_path, attest)
+        writer.queue._verify()
+        tip = chain.learning_tip(proof, workspace, reclaim_unsealed=False,
+            _projection_targets=writer.targets, _projection_open=True,
+            _managed_projection=True)
+        if (tip["slot"] is None or tip["intent"] is None or
+                tip.get("debug_cut_pending") is not None):
+            raise V2OriginalConfigRefused("managed_learning_open_history_required")
+        intent = tip["intent"]
+        if (intent.get("kind") != "original-learning-cycle-prepared" or
+                intent.get("generation") != proof.generation or
+                intent.get("operation_id") != proof.operation_id or
+                intent.get("owner_candidate_sha256") != proof.owner_candidate_sha256 or
+                intent.get("final_args_sha256") != proof.final_args_sha256 or
+                intent.get("native_map_sha256") != proof.native_map_sha256):
+            raise V2OriginalConfigRefused("managed_learning_open_owner_changed")
+        return tip
+    tip = snapshot()
+    slot, intent = tip["slot"], tip["intent"]
+    destination = slot / "destination"
+    checkpoint = destination / "checkpoint.json"
+    plan = destination / "plan.json"
+    if checkpoint.exists() or checkpoint.is_symlink():
+        _preflight_original_checkpoint_cleanup_locked(
+            writer, proof, workspace, tip, config_fd=config_fd, config_path=config_path,
+            owned_root=owned_root, manual_hostlists=manual_hostlists,
+            global_exclude=global_exclude, attest=attest, inspect=inspect, psl=psl,
+            managed_terminal_record=managed_terminal_record)
+    elif plan.exists() or plan.is_symlink():
+        if set(writer.queue.segments()) != _original_learning_pending_from_tip(
+                tip, managed_terminal_record):
+            raise V2OriginalConfigRefused("managed_learning_open_foreign_pending")
+        preview_original_partial_learning_tree_locked(
+            writer, proof, workspace, config_fd=config_fd, config_path=config_path,
+            owned_root=owned_root, manual_hostlists=manual_hostlists,
+            global_exclude=global_exclude, attest=attest, inspect=inspect, psl=psl,
+            managed_terminal_record=managed_terminal_record)
+    else:
+        if (set(writer.queue.segments()) != _original_learning_pending_from_tip(
+                tip, managed_terminal_record) or
+                set(os.listdir(slot)) != {"intent.json", "native"}):
+            raise V2OriginalConfigRefused("managed_learning_prepared_has_effects")
+        prefix = chain.attest_learning_cycle_prefix(
+            proof, workspace, slot, intent, attest=attest, inspect=inspect)
+        if (prefix["p2b_drained"] is not True or prefix["commit_authorized"] is not False or
+                prefix["ack_authorized"] is not False):
+            raise V2OriginalConfigRefused("managed_learning_prepared_source_refused")
+        _project_managed_learning_tree(workspace, COMMON_ACTIVE, tip,
+            owner=writer.receipts.uid, edit=edit, epoch=epoch, anchor=anchor, prepared=True)
+        if (set(os.listdir(slot)) != {"intent.json", "native"} or
+                chain.attest_learning_cycle_prefix(
+                    proof, workspace, slot, intent, attest=attest, inspect=inspect) != prefix):
+            raise V2OriginalConfigRefused("managed_learning_prepared_source_raced")
+    if snapshot() != tip:
+        raise V2OriginalConfigRefused("managed_learning_open_history_changed")
+
+
 def process_original_learning_cycle(
         writer, proof, workspace, *, config_fd, config_path, owned_root,
         manual_hostlists, global_exclude, attest, inspect=probe_pending_fd,
-        psl=None, stopped=False):
+        psl=None, stopped=False, _managed_terminal_record=None):
     """One original Config/FD9/P2a minute, independent native N streams.
 
     The shared original P1/DestinationCommit handles every destination and
@@ -4577,24 +6069,54 @@ def process_original_learning_cycle(
     changes process state or manipulates firewall rules.
     """
     from auto_detect_original_history import _held
-    if type(stopped) is not bool:
+    if type(stopped) is not bool or (stopped and _managed_terminal_record is not None):
         raise V2OriginalConfigRefused("learning_cycle_invalid_owner_lifecycle")
+    context = None
+    if _managed_terminal_record is not None:
+        attest, _, _, _ = _managed_terminal_attester(_managed_terminal_record, proof, config_fd)
+        context = (writer, _managed_terminal_record, config_fd, config_path)
     chain = CursorChain(writer.receipts, writer.queue)
     with writer.exclusive_targets():
         _held(writer, proof, workspace, config_fd, config_path, attest)
         if stopped and sys.platform.startswith("freebsd"):
-            from auto_detect_owner import attest_learning_stopped_generation
-            if attest_learning_stopped_generation() != proof:
+            if attest_original_stopped_learning_for_scope(attest) != proof:
                 raise V2OriginalConfigRefused("learning_cycle_not_stopped_owner")
+        if stopped:
+            _preflight_original_stopped_learning_resume_locked(
+                writer, proof, workspace, config_fd=config_fd,
+                config_path=config_path, owned_root=owned_root,
+                manual_hostlists=manual_hostlists,
+                global_exclude=global_exclude, attest=attest,
+                inspect=inspect, psl=psl)
         # A RUNNING dvtws2 may use the original owner to rotate a fully
         # ACKed 2-MiB diagnostic inode. A STOPPED generation must first
         # finish its remaining native/Config/P1 WAL without inventing a
         # new live log or treating a stopped PID as a running collector.
         rotated = False
-        if not stopped:
+        managed_open = False
+        if context is not None:
+            # An open pre-checkpoint plan must continue the same managed
+            # ACK projection. Never fold or rotate an unACKed plan.
+            chain.ensure_capacity(proof, workspace=workspace, attest=attest,
+                                  _managed_context=context)
+            tip = chain.learning_tip(proof, workspace, reclaim_unsealed=False,
+                _projection_targets=writer.targets, _projection_open=True,
+                _managed_projection=True)
+            managed_open = tip["intent"] is not None
+            if managed_open:
+                _preflight_original_managed_learning_open_locked(
+                    writer, proof, workspace, config_fd=config_fd,
+                    config_path=config_path, owned_root=owned_root,
+                    manual_hostlists=manual_hostlists, global_exclude=global_exclude,
+                    attest=attest, inspect=inspect, psl=psl,
+                    managed_terminal_record=_managed_terminal_record)
+            else:
+                _fold_original_managed_learning_locked(chain, proof, workspace, context)
+        if not stopped and not managed_open:
             rotated = chain.rotate_learning_debug_once(
                 proof, workspace, attest=attest, inspect=inspect)
-        chain.ensure_capacity(proof, workspace=workspace, attest=attest)
+        if context is None:
+            chain.ensure_capacity(proof, workspace=workspace, attest=attest)
         prepared = chain.prepare_learning_cycle(
             proof, workspace, attest=attest, inspect=inspect)
     if prepared is None:
@@ -4606,11 +6128,28 @@ def process_original_learning_cycle(
         writer, proof, workspace, config_fd=config_fd, config_path=config_path,
         owned_root=owned_root, manual_hostlists=manual_hostlists,
         global_exclude=global_exclude, attest=attest, inspect=inspect, psl=psl,
-        sequence=sequence, prepare=prepare, stopped=stopped)
+        sequence=sequence, prepare=prepare, stopped=stopped,
+        _managed_terminal_record=_managed_terminal_record)
     slot = prepared["slot"]
     intent = json.loads(_read(slot / "intent.json", writer.receipts.uid))
     with writer.exclusive_targets():
         _held(writer, proof, workspace, config_fd, config_path, attest)
+        if stopped:
+            _preflight_original_stopped_learning_resume_locked(
+                writer, proof, workspace, config_fd=config_fd,
+                config_path=config_path, owned_root=owned_root,
+                manual_hostlists=manual_hostlists,
+                global_exclude=global_exclude, attest=attest,
+                inspect=inspect, psl=psl)
+        if context is not None:
+            # Recheck the committed tree under the reacquired original lock
+            # before touching native N. The checkpoint must not replay P1.
+            _preflight_original_managed_learning_open_locked(
+                writer, proof, workspace, config_fd=config_fd,
+                config_path=config_path, owned_root=owned_root,
+                manual_hostlists=manual_hostlists, global_exclude=global_exclude,
+                attest=attest, inspect=inspect, psl=psl,
+                managed_terminal_record=_managed_terminal_record)
         _complete_original_learning_cycle_locked(
             writer, proof, workspace, slot, intent, owned_root=owned_root,
             manual_hostlists=manual_hostlists, global_exclude=global_exclude,

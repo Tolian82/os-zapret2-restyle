@@ -25,12 +25,12 @@ HERE = Path(__file__).resolve().parent
 SERVICE = Path("/usr/local/opnsense/scripts/OPNsense/Zapret/zapret_service.sh")
 OPTIN = "ZAPRET2_G05_ROLLBACK_NATIVE"
 STATUS = "PASS_G05_POST_ACTIVATION_PRE_SAVE_NATIVE_ROLLBACK"
-SAVE_LINE = '    shared_apply_native_config save "$_shared_apply_id" "$_shared_apply_page"\n'
-SAVE_STATUS = '    _shared_apply_save_status=$?\n'
+SAVE_LINE = '        shared_apply_native_config save "$_shared_apply_id" "$_shared_apply_page"\n'
+SAVE_STATUS = '        _shared_apply_save_status=$?\n'
 FAULT_LINE = (
-    '    # G05 TEMPORARY TEST COPY ONLY: fail after a real activation.\n'
-    '    printf "%s\\n" g05-activated-before-config-save > "${G05_FAULT_MARKER:?}"\n'
-    '    (exit 69)\n'
+    '        # G05 TEMPORARY TEST COPY ONLY: fail after a real activation.\n'
+    '        printf "%s\\n" g05-activated-before-config-save > "${G05_FAULT_MARKER:?}"\n'
+    '        (exit 69)\n'
 )
 
 
@@ -54,17 +54,27 @@ def load(filename):
 
 
 def fault_copy(source):
-    """Keep all unmodified entrypoint code and one deterministic fault seam."""
-    need(source.count(SAVE_LINE + SAVE_STATUS) == 1,
+    """Instrument only the ordinary save inside the actual unbound executor."""
+    anchor = "\nshared_apply_activate_and_commit_service()\n{\n"
+    need(source.count(anchor) == 1, "G05_FAULT_EXECUTOR_NOT_UNIQUE")
+    start = source.index(anchor)
+    end = source.index("\n}\n", start) + len("\n}\n")
+    block = source[start:end]
+    save = "\n" + SAVE_LINE + SAVE_STATUS
+    attest = '    if ! apply_runtime_attest_activated; then\n'
+    restore = ('        if [ "$_shared_apply_save_status" -ne 0 ]; then\n'
+               '            if [ "$_shared_apply_save_status" -eq 69 ]; then\n'
+               '                if apply_runtime_restore; then\n')
+    need(source.count(save) == 1 and block.count(save) == 1,
          "G05_FAULT_NATIVE_CONFIG_CALL_NOT_UNIQUE")
-    need(source.count('    if ! apply_runtime_attest_activated; then\n') == 1,
+    need(block.count(attest) == 1 and block.index(attest) < block.index(save),
          "G05_FAULT_POST_ACTIVATION_PROOF_MISSING")
-    need(source.index('    if ! apply_runtime_attest_activated; then\n') <
-         source.index(SAVE_LINE), "G05_FAULT_WOULD_PRECEDE_ACTIVATION")
-    need(source.count('    if [ "$_shared_apply_save_status" -ne 0 ]; then\n') == 1,
+    need(block.count(restore) == 1 and
+         block.index(restore) == block.index(save) + len(save),
          "G05_FAULT_RESTORE_BRANCH_MISSING")
-    return source.replace(SAVE_LINE, FAULT_LINE, 1)
-
+    need("g05-activated-before-config-save" not in source,
+         "G05_FAULT_ALREADY_INSTRUMENTED")
+    return source[:start] + block.replace(SAVE_LINE, FAULT_LINE, 1) + source[end:]
 
 def envelope(wan, baseline):
     need(wan == "wan", "G05_FAULT_UNEXPECTED_TARGET")
@@ -135,6 +145,9 @@ def execute():
     need(stat.S_ISREG(info.st_mode) and info.st_uid == 0 and not SERVICE.is_symlink(),
          "G05_FAULT_INSTALLED_SERVICE_UNTRUSTED")
     source = SERVICE.read_text()
+    need(not os.path.lexists("/root/zapret2-ci-tools/universal-v1") and
+         source == (HERE.parent / "src/opnsense/scripts/OPNsense/Zapret/zapret_service.sh").read_text(),
+         "G05_FAULT_DISPOSABLE_EXACT_SERVICE_REQUIRED")
     patched = fault_copy(source)
     need(patched != source and patched.count("g05-activated-before-config-save") == 1,
          "G05_FAULT_COPY_NOT_ISOLATED")
@@ -217,19 +230,22 @@ def execute():
 
 
 def self_test():
-    seed = (
-        "    if ! apply_runtime_attest_activated; then\n"
-        '    if ! shared_apply_bundle_service verify "x"; then\n'
-        + SAVE_LINE + SAVE_STATUS +
-        '    if [ "$_shared_apply_save_status" -ne 0 ]; then\n'
-    )
+    source_path = HERE.parent / "src/opnsense/scripts/OPNsense/Zapret/zapret_service.sh"
+    seed = source_path.read_text(encoding="utf-8")
     patched = fault_copy(seed)
     need(SAVE_LINE not in patched and FAULT_LINE in patched and
-         SAVE_STATUS in patched, "G05_FAULT_SELFTEST_FAILED")
+         SAVE_STATUS in patched and
+         patched.replace(FAULT_LINE, SAVE_LINE, 1) == seed,
+         "G05_FAULT_SELFTEST_FAILED")
+    lint = subprocess.run(["/bin/sh", "-n"], input=patched, text=True,
+                          capture_output=True, timeout=15, check=False)
+    need(lint.returncode == 0, "G05_FAULT_PATCHED_SHELL_SYNTAX")
     for damaged in (
         seed.replace(SAVE_LINE, ""),
         seed.replace(SAVE_LINE + SAVE_STATUS, 2 * (SAVE_LINE + SAVE_STATUS)),
-        seed.replace("apply_runtime_attest_activated", "fake_witness"),
+        seed.replace("    if ! apply_runtime_attest_activated; then",
+                     "    if ! fake_witness; then"),
+        patched,
     ):
         try:
             fault_copy(damaged)

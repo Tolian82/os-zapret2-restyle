@@ -72,7 +72,8 @@ class FDPortable(unittest.TestCase):
                                         owner=self.owner, runner=runner,
                                         platform="freebsd15", **kwargs)
 
-    def stopped_probe(self, runner, attest, *, learning=False, retiring=False, **kwargs):
+    def stopped_probe(self, runner, attest, *, learning=False, retiring=False,
+                      scope_type=None, **kwargs):
         # The original FD9 epoch witness is injected only in this portable
         # parser fixture; the real method always imports the native one.
         original_fstat = os.fstat
@@ -88,6 +89,7 @@ class FDPortable(unittest.TestCase):
              mock.patch.object(mod.os, "fstat", side_effect=as_root), \
              mock.patch.dict(sys.modules, {
                  "auto_detect_owner": SimpleNamespace(
+                     PendingAutoLearningScope=scope_type,
                      attest_stopped_generation=(
                          attest if not learning else
                          mock.Mock(side_effect=AssertionError("schema2_stop_called"))),
@@ -143,6 +145,30 @@ class FDPortable(unittest.TestCase):
         self.assertEqual(attest.call_count, 2)
         self.assertEqual([x[0] for x in runner.commands], ["/usr/bin/fstat"])
 
+    def test_pending_auto_learning_census_rechecks_exact_scope(self):
+        # This standalone parser fixture injects the owner module. The
+        # actual scope and WAL checks are exercised in test-auto-detect-owner.
+        class Scope:
+            def __call__(self):
+                raise AssertionError("unpatched scope")
+        scope = Scope()
+        proof = SimpleNamespace(owner=self.owner)
+        ordinary = mock.Mock(side_effect=AssertionError("ordinary owner called"))
+        def probe(runner):
+            return self.stopped_probe(runner, ordinary, learning=True,
+                                      scope_type=Scope, _pending_auto_scope=scope)
+        with mock.patch.object(Scope, "__call__", return_value=proof) as attest:
+            runner = FakeRunner()
+            self.assertEqual(probe(runner), mod.FDState.DRAINED)
+            self.assertEqual(attest.call_count, 2)
+            self.assertEqual([x[0] for x in runner.commands], ["/usr/bin/fstat"])
+            row = (f"root previous 991 7 {self.devid} {self.stat.st_ino} "
+                   f"100600 8 w {self.segment}\n")
+            self.assertEqual(probe(FakeRunner(fstat=HEADER + row)), mod.FDState.BUSY)
+            attest.side_effect = [proof, ValueError("changed WAL")]
+            self.assertEqual(probe(FakeRunner()), mod.FDState.UNKNOWN)
+            ordinary.assert_not_called()
+
     def test_schema3_prepared_predecessor_uses_same_global_fd_scan(self):
         from unittest.mock import Mock
         attest = Mock(return_value=SimpleNamespace(owner=self.owner))
@@ -157,6 +183,33 @@ class FDPortable(unittest.TestCase):
         self.assertEqual(
             self.stopped_probe(FakeRunner(), attest,
                                learning=True, retiring=True), mod.FDState.UNKNOWN)
+
+    def test_retiring_refusal_diagnostics_preserve_fail_closed(self):
+        proof = SimpleNamespace(owner=self.owner)
+        # The real attester returns a typed proof or raises; it never
+        # returns None. Exercise a mismatched owner and refused attestation.
+        stale = SimpleNamespace(owner=mod.OwnerToken(
+            self.owner.pid + 1, self.owner.started, self.owner.executable))
+        for runner, attest, expected in (
+                (FakeRunner(rc=1), mock.Mock(return_value=proof), "fd-census-rc"),
+                (FakeRunner(stderr="private.example"), mock.Mock(return_value=proof), "fd-census-stderr"),
+                (FakeRunner(fstat="bad header\n"), mock.Mock(return_value=proof), "fd-census-header"),
+                (FakeRunner(fstat=HEADER + "private.example\n"), mock.Mock(return_value=proof), "fd-census-row"),
+                (FakeRunner(), mock.Mock(return_value=stale), "fd-owner-pre"),
+                (FakeRunner(), mock.Mock(side_effect=[proof, stale]), "fd-owner-post"),
+                (FakeRunner(), mock.Mock(side_effect=RuntimeError("attestation refused")), "fd-owner-pre"),
+                (FakeRunner(), mock.Mock(side_effect=[proof, RuntimeError("attestation refused")]), "fd-owner-post")):
+            with self.subTest(expected=expected):
+                codes = []
+                state = self.stopped_probe(runner, attest, learning=True, retiring=True,
+                                           refusal=codes.append)
+                self.assertEqual(state, mod.FDState.UNKNOWN)
+                self.assertIn(expected, codes)
+                self.assertNotIn("private.example", repr(codes))
+        codes = []
+        self.assertEqual(self.stopped_probe(FakeRunner(), mock.Mock(return_value=proof),
+                         learning=True, retiring=True, refusal=codes.append), mod.FDState.DRAINED)
+        self.assertEqual(codes, [])
 
     def test_schema3_prepared_predecessor_preserves_foreign_open_fd(self):
         from unittest.mock import Mock
@@ -278,6 +331,104 @@ class FDPortable(unittest.TestCase):
     def test_fstat_error_or_verbose_warning_is_unknown(self):
         self.assertEqual(self.probe(FakeRunner(rc=1)), mod.FDState.UNKNOWN)
         self.assertEqual(self.probe(FakeRunner(stderr="incomplete vnode\n")), mod.FDState.UNKNOWN)
+
+    def test_stopped_census_warning_categories_never_grant_drain(self):
+        proof = SimpleNamespace(owner=self.owner)
+        gone = "fstat: kinfo_getfile(): No such process"
+        for stderr, category in (
+            (gone + "\n", "process_gone"),
+            (gone + "\n" + gone + "\n", "process_gone"),
+            ("fstat: kinfo_getfile(): No such file or directory\n", "file_gone"),
+            ("fstat: kinfo_getfile(): Permission denied\n", "permission"),
+            ("fstat: kinfo_getfile(): Cannot allocate memory\n", "memory"),
+            ("unknown file type 12 for file 3 of pid 123\n", "file_type"),
+            ("fstat: sysctl(kern.proc): No such process\n", "process_table"),
+            (gone + "\nunknown file type 12 for file 3 of pid 123\n", "mixed"),
+            (gone + " private.example\n", ""),
+            (gone + "\n/private/path\n", ""),
+            ("x" * 8193, ""),
+        ):
+            with self.subTest(category=category):
+                stages = []
+                state = self.stopped_probe(FakeRunner(stderr=stderr),
+                    mock.Mock(return_value=proof), learning=True,
+                    _s13_ci_step=stages.append)
+                expected = "fd_census_stderr" + ("_" + category if category else "")
+                self.assertEqual(state, mod.FDState.UNKNOWN)
+                self.assertEqual(stages[-1], expected)
+                self.assertNotIn("private.example", repr(stages))
+                self.assertNotIn("/private/path", repr(stages))
+                self.assertNotIn("123", repr(stages))
+        codes = []
+        self.assertEqual(self.stopped_probe(FakeRunner(stderr=gone),
+            mock.Mock(return_value=proof), learning=True, retiring=True,
+            refusal=codes.append), mod.FDState.UNKNOWN)
+        self.assertIn("fd-census-stderr", codes)
+        self.assertNotIn("fd-census-stderr-process-gone", codes)
+
+    def test_exact_process_gone_requires_fresh_complete_global_scan(self):
+        proof = SimpleNamespace(owner=self.owner)
+        gone = "fstat: kinfo_getfile(): No such process\n"
+        first = subprocess.CompletedProcess([], 0, HEADER, gone)
+        clean = subprocess.CompletedProcess([], 0, HEADER, "")
+        attest = mock.Mock(return_value=proof)
+        runner = mock.Mock(side_effect=[first, clean])
+        codes = []
+        self.assertEqual(self.stopped_probe(runner, attest, learning=True,
+                         retiring=True, refusal=codes.append), mod.FDState.DRAINED)
+        self.assertEqual(attest.call_count, 3)
+        self.assertEqual(runner.call_count, 2)
+        for call in runner.call_args_list:
+            self.assertEqual(call.args[0], ["/usr/bin/fstat", "-n", "-v", "-m", str(self.segment)])
+        self.assertEqual(codes, [])
+
+    def test_retry_is_bounded_and_never_uses_incomplete_evidence(self):
+        proof = SimpleNamespace(owner=self.owner)
+        gone = "fstat: kinfo_getfile(): No such process\n"
+        clean = subprocess.CompletedProcess([], 0, HEADER, "")
+        warned = subprocess.CompletedProcess([], 0, HEADER, gone)
+        row = (f"root previous 991 7 {self.devid} {self.stat.st_ino} "
+               f"100600 8 w {self.segment}\n")
+        busy = subprocess.CompletedProcess([], 0, HEADER + row, "")
+        for first, second, expected, calls in (
+            (warned, warned, mod.FDState.UNKNOWN, 2),
+            (warned, busy, mod.FDState.BUSY, 2),
+            (warned, subprocess.CompletedProcess([], 0, HEADER, "other warning"), mod.FDState.UNKNOWN, 2),
+            (warned, subprocess.CompletedProcess([], 0, "bad header", ""), mod.FDState.UNKNOWN, 2),
+            (warned, subprocess.TimeoutExpired("fstat", 5), mod.FDState.UNKNOWN, 2),
+            (subprocess.CompletedProcess([], 0, HEADER + row, gone), clean, mod.FDState.UNKNOWN, 1),
+            (subprocess.CompletedProcess([], 0, "bad header", gone), clean, mod.FDState.UNKNOWN, 1),
+            (subprocess.CompletedProcess([], 1, HEADER, gone), clean, mod.FDState.UNKNOWN, 1),
+            (subprocess.CompletedProcess([], 0, HEADER, gone + "other warning\n"), clean, mod.FDState.UNKNOWN, 1),
+            (busy, clean, mod.FDState.BUSY, 1),
+        ):
+            with self.subTest(first=first, second=second):
+                runner = mock.Mock(side_effect=[first, second])
+                self.assertEqual(self.stopped_probe(runner,
+                    mock.Mock(return_value=proof), learning=True), expected)
+                self.assertEqual(runner.call_count, calls)
+
+    def test_retry_rechecks_owner_and_pinned_file_before_and_after(self):
+        proof = SimpleNamespace(owner=self.owner)
+        stale = SimpleNamespace(owner=mod.OwnerToken(
+            self.owner.pid + 1, self.owner.started, self.owner.executable))
+        warned = subprocess.CompletedProcess([], 0, HEADER,
+            "fstat: kinfo_getfile(): No such process\n")
+        clean = subprocess.CompletedProcess([], 0, HEADER, "")
+        for owners, calls in (([proof, stale], 1), ([proof, proof, stale], 2)):
+            with self.subTest(calls=calls):
+                runner = mock.Mock(side_effect=[warned, clean])
+                self.assertEqual(self.stopped_probe(runner,
+                    mock.Mock(side_effect=owners), learning=True), mod.FDState.UNKNOWN)
+                self.assertEqual(runner.call_count, calls)
+        def changed_file(*args, **kwargs):
+            with self.segment.open("ab") as stream:
+                stream.write(b"changed\n")
+            return warned
+        runner = mock.Mock(side_effect=changed_file)
+        self.assertEqual(self.stopped_probe(runner,
+            mock.Mock(return_value=proof), learning=True), mod.FDState.UNKNOWN)
+        self.assertEqual(runner.call_count, 1)
 
     def test_platform_and_bad_owner_refuse(self):
         r = FakeRunner()

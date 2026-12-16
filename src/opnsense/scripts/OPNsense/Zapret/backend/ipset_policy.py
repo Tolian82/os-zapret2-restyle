@@ -19,6 +19,11 @@ SCHEMA_VERSION = 1
 MAX_BYTES = 262_144
 MAX_ENTRIES = 4096
 LISTS = ("telegram", "discord", "x", "sip", "custom", "exclude")
+# Each union contains at most one network per admitted input entry.
+# Full IPv6 CIDR text is at most 43 ASCII bytes; quotes/comma/space fit
+# within 48 bytes per entry. Reserve 1024 bytes per list for fixed schema
+# fields and counters. Keep all existing per-list byte/entry limits.
+MAX_MANIFEST_BYTES = len(LISTS) * (MAX_ENTRIES * 48 + 1024)
 LABELS = {"telegram": "Telegram IPs", "discord": "DISCORD IPs", "x": "X IPs",
           "sip": "SIP IPs", "custom": "CUSTOM IPs", "exclude": "Exclude IPSet"}
 
@@ -113,6 +118,8 @@ def batch(input_root: Path, managed: Path, manifest_path: Path) -> None:
     document = {"schema_version": SCHEMA_VERSION, "lists": evidence}
     witness_bytes = (json.dumps(document, sort_keys=True, separators=(",", ":"),
                                 ensure_ascii=True) + "\n").encode("utf-8")
+    if len(witness_bytes) > MAX_MANIFEST_BYTES:
+        raise IPSetError("prepared IPSET manifest exceeds derived schema bound")
     with tempfile.TemporaryDirectory(prefix=".ipset-policy-", dir=managed.parent) as scratch:
         stage = Path(scratch)
         for name, content in compiled.items():

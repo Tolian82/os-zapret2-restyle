@@ -85,4 +85,28 @@ if bash "$ROOT/scripts/verify-pr-revisions.sh" "$base" HEAD "v0.6.1_13: Docs" >/
   echo "FAIL: new unversioned commit passed" >&2; exit 1
 fi
 
+# An exact old S14 subject cannot be reused by a NEW commit, even with
+# the exact historical candidate version. No subject-only grandfathering.
+git reset --hard -q "$base"
+echo 0.6.5 > VERSION
+printf 'PLUGIN_REVISION=    245\n' > Makefile
+git add VERSION Makefile
+git commit -qm "v0.6.5_245: Synthetic historical base"
+s14_base="$(git rev-parse HEAD)"
+printf 'PLUGIN_REVISION=    246\n' > Makefile
+git add Makefile
+git commit -qm "v0.6.5_246: Synthetic candidate"
+for subject in \
+    'S14: prepare private joined Found D20 readback without Config authority' \
+    'S14: join RUNNING Found Apply, recovery and original Config commit' \
+    'S14 Source: restore extracted abort helper and portable jq fixture' \
+    'S14 Source: include original activation dependencies in runtime fixtures'; do
+  git commit --allow-empty -qm "$subject"
+  if bash "$ROOT/scripts/verify-pr-revisions.sh" "$s14_base" HEAD "v0.6.5_246: S14" >"$tmp/rejection.log" 2>&1; then
+    echo "FAIL: new S14 commit reused an immutable subject" >&2; exit 1
+  fi
+  grep -Fq "Invalid commit $(git rev-parse HEAD): $subject; expected v0.6.5_246:" "$tmp/rejection.log"
+  git reset --hard -q HEAD^
+done
+bash "$ROOT/scripts/verify-pr-revisions.sh" "$s14_base" HEAD "v0.6.5_246: S14"
 echo "PASS: docs-only bump, source fixup, stale/skip/reuse refusal, stage reset and commit-title policy"

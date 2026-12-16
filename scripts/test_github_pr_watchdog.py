@@ -64,6 +64,46 @@ class PolicyTests(unittest.TestCase):
             w.workflow_policy('name: Invalid\non:\n  pull_request:\n    paths: [src/**]\n    paths-ignore: [src/test/**]\n')
 
 
+class SourceRefHygieneTests(unittest.TestCase):
+    @staticmethod
+    def ref(scope, sha):
+        return {'ref': f'refs/heads/ci/source/{scope}/{sha}',
+                'object': {'type': 'commit', 'sha': sha}}
+
+    def test_budget_is_per_scope_and_read_only(self):
+        refs = [self.ref('s14', c * 40) for c in 'abc'] + [self.ref('s15', 'd' * 40)]
+        class Stub:
+            def call(self, path):
+                if path != 'git/matching-refs/heads/ci/source/':
+                    raise AssertionError('unexpected API action')
+                return refs
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(w.audit_source_refs(Stub()), {'s14': 3, 's15': 1})
+        self.assertIn('s14: 3 refs exceed budget 2', out.getvalue())
+        self.assertNotIn('s15: 1 refs exceed', out.getvalue())
+        self.assertIn('read-only-inventory', out.getvalue())
+        self.assertEqual(w.source_ref_inventory([]), {})
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            refs.pop(2)
+            self.assertEqual(w.audit_source_refs(Stub()), {'s14': 2, 's15': 1})
+        self.assertNotIn('::warning', out.getvalue())
+
+    def test_unknown_or_moved_ref_is_not_safe_inventory(self):
+        valid = self.ref('s14', 'a' * 40)
+        for malformed in (None, {}, [valid, valid], [self.ref('s14', 'bad')],
+                          [{**valid, 'object': {'type': 'commit', 'sha': 'b' * 40}}],
+                          [{**valid, 'ref': 'refs/heads/main'}]):
+            with self.subTest(malformed=malformed), self.assertRaises(ValueError):
+                w.source_ref_inventory(malformed)
+        class Stub:
+            def call(self, path):
+                return {}
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertIsNone(w.audit_source_refs(Stub()))
+        self.assertIn('Inventory unverified', out.getvalue())
+
+
 class CheckStateTests(unittest.TestCase):
     checks = ['CI', 'Pull request title']
 

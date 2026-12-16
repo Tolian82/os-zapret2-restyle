@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""TZ6v5 S03e1: real legacy public CLI strict-options expected RED + GUI source route.
+"""TZ6v5 S03e1: current strict CLI and historical GUI source routes.
 
 Native mode is allowed ONLY on cold disposable FreeBSD CI, BEFORE any engine
-installation. No real start/stop/restart reaches the dispatcher: mutating
-verbs are invoked ONLY while the actual ORIGINAL lockf FD9 is provably held
-on a private temp path; all must return BUSY. Other commands are plain
-status/unsupported/help, with exact Config/IPFW before-after fingerprints.
-This is not a complete V5-14/16 implementation or native GUI locale proof.\nThe historic status --json RED becomes S05a GREEN; other CLI RED remains.
+installation. Valid mutating commands are invoked ONLY while the actual
+original lockf FD9 is provably held on a private path. Help and invalid
+options must return before FD9, including while it is BUSY. Read-only Status
+and exact Config/IPFW fingerprints remain mandatory. No successful force,
+physical transition or native GUI locale proof is claimed here.
 """
 from __future__ import annotations
 
@@ -67,7 +67,7 @@ def ipfw_snapshot() -> tuple[int, str, str]:
 
 
 def source_routes() -> dict:
-    """Read updated PHP/Volt/configd routes. SOURCE only; old CLI remains RED."""
+    """Read updated PHP/Volt/configd routes; source-only evidence."""
     files = {name: path.read_text(encoding="utf-8") for name, path in
              (("controller", CONTROLLER), ("general", GENERAL),
               ("voice", VOICE), ("actions", ACTION),
@@ -94,8 +94,8 @@ def source_routes() -> dict:
           "localizeStrategiesApplyError(message)" in g,
           "S03E_STRATEGIES_PRODUCER_CONSUMER_CHANGED")
     check("const isRussian" in g and
-          "Не удалось запустить Zapret2. Проверьте WAN интерфейс." in g and
-          "Zapret2 could not be started. Check the WAN interface." in g,
+          "Запуск Zapret2 не подтверждён. Проверьте состояние службы и журнал." in g and
+          "Zapret2 Start was not confirmed. Check the service status and log." in g,
           "S03E_STRATEGIES_RU_EN_FALLBACK_MISSING")
     # After S03e2 owner approval, Voice no longer advertises lifecycle
     # Start/Stop. This updates only source observations; the original CLI
@@ -113,9 +113,11 @@ def source_routes() -> dict:
     gen_handler = g[gstart:gend]
     check("currentServiceState === 'started' ? 'stop' : 'start'" in gen_handler and
           ".fail(function(xhr)" in gen_handler and
-          "Не удалось запустить Zapret2." in gen_handler and
-          "Не удалось остановить Zapret2." in gen_handler and
-          "Zapret2 could not be stopped." in gen_handler and
+          "Запуск Zapret2 не подтверждён." in gen_handler and
+          "Остановка Zapret2 не подтверждена." in gen_handler and
+          "Zapret2 Start was not confirmed." in gen_handler and
+          "Zapret2 Stop was not confirmed." in gen_handler and
+          "const message = action === 'stop' ? '' : knownStartError;" in gen_handler and
           "action === 'stop'" in gen_handler,
           "S03E_STRATEGIES_START_STOP_ACTION_FALLBACK_SOURCE_CHANGED")
     check("case \"\u0024{1:-}\" in" in s and
@@ -168,6 +170,58 @@ def assert_foreign_same(before_config, before_ipfw) -> None:
           "S03E_FOREIGN_CONFIG_IPFW_OR_ENGINE_MUTATION")
 
 
+def early_cli_contract(env: dict, lock: Path) -> tuple[int, int]:
+    # The same actual shell subprocess assertions are used without modules
+    # on Linux and on the cold native guest, both before and during BUSY.
+    before = ((lock.stat().st_ino, lock.stat().st_mtime_ns, lock.read_bytes())
+              if lock.exists() else None)
+    helps = (("--help",),) + tuple((verb, "--help") for verb in
+                                 ("start", "stop", "restart", "reload", "status"))
+    invalid = (("--help", "--force"), ("reload", "--force"),
+               ("status", "--force"), ("status", "--json", "--json"),
+               ("status", "--unknown"), ("reload", "--check", "--check"),
+               ("start", "--unknown"), ("stop", "--check"),
+               ("restart", "--help", "--unknown")) + tuple(
+                   (verb, "--force", "--force") for verb in ("start", "stop", "restart"))
+    for args in helps:
+        p = invoke(list(args), env)
+        wanted = ("start|stop|restart|reload|status" if args == ("--help",)
+                  else "Usage: zapret_service.sh " + args[0])
+        check(p.returncode == 0 and wanted in p.stdout and not p.stderr,
+              "S03E_HELP_CONTRACT_FAILED_" + "_".join(args))
+        if args[0] in ("start", "stop", "restart"):
+            check("--force" in p.stdout and "verified" in p.stdout,
+                  "S03E_FORCE_HELP_SCOPE_MISSING")
+        if args[0] == "reload":
+            check("--check [--json]" in p.stdout, "S03E_RELOAD_HELP_SCOPE_MISSING")
+        if args[0] == "status":
+            check("--json" in p.stdout, "S03E_STATUS_HELP_SCOPE_MISSING")
+    for args in invalid:
+        p = invoke(list(args), env)
+        check((p.returncode, p.stdout, p.stderr.strip()) ==
+              (64, "", "ERROR: INVALID_ARGUMENT"),
+              "S03E_INVALID_ARGUMENT_CONTRACT_FAILED_" + "_".join(args))
+    after = ((lock.stat().st_ino, lock.stat().st_mtime_ns, lock.read_bytes())
+             if lock.exists() else None)
+    check(before == after, "S03E_EARLY_CLI_TOUCHED_FD9")
+    return len(helps), len(invalid)
+
+
+def portable_early_cli() -> None:
+    with tempfile.TemporaryDirectory(prefix="s03e-early-cli-") as dirname:
+        root = Path(dirname)
+        lock = root / "fd9"
+        env = {**os.environ, "SCRIPT_DIR": str(root / "no-modules"),
+               "BACKEND_DIR": str(root / "no-modules"),
+               "LIFECYCLE_LOCK_FILE": str(lock)}
+        helps, invalid = early_cli_contract(env, lock)
+        check(not list(root.iterdir()), "S03E_EARLY_CLI_CREATED_FILES")
+        lock.write_bytes(b"sentinel\n")
+        check(early_cli_contract(env, lock) == (helps, invalid) and
+              list(root.iterdir()) == [lock], "S03E_EARLY_CLI_CHANGED_FILES")
+        print(f"S03E_PORTABLE_EARLY_CLI=PASS help={helps} invalid={invalid}")
+
+
 def native_cli() -> dict:
     native_preflight()
     before_config, before_ipfw = file_digest(CONFIG), ipfw_snapshot()
@@ -179,23 +233,12 @@ def native_cli() -> dict:
                "LIFECYCLE_LOCK_FILE": str(lock),
                "LOCKF_BIN": str(LOCKF),
                "PYTHONDONTWRITEBYTECODE": "1"}
-        # S05f1 intentionally turns reload --check [--json] GREEN on the
-        # already accepted S04 read-only facts. This historical S03E RED
-        # checks only unsupported help/force forms. Never expect valid
-        # observational options to report old generic usage again.
-        unsupported = (
-            ("--help",), ("reload", "--help"), ("reload", "--force"),
-            ("unknown-verb",),
-        )
-        for args in unsupported:
-            p = invoke(list(args), env)
-            expected_error = ("ERROR: INVALID_ARGUMENT" if args[0] == "reload"
-                              else "usage: zapret_service.sh")
-            check(p.returncode == 64 and
-                  expected_error in p.stderr and
-                  not lock.exists(),
-                  "S03E_UNSUPPORTED_USAGE_RED_CHANGED_" + "_".join(args))
-            assert_foreign_same(before_config, before_ipfw)
+        helps, invalid = early_cli_contract(env, lock)
+        assert_foreign_same(before_config, before_ipfw)
+        p = invoke(["unknown-verb"], env)
+        check(p.returncode == 64 and "usage: zapret_service.sh" in p.stderr and
+              not lock.exists(), "S03E_UNKNOWN_VERB_NOT_REFUSED")
+        assert_foreign_same(before_config, before_ipfw)
         # S05c1 plain Status is read-only also for the PRIVATE original FD9
         # lock path: old stdout/rc remain, but no file is created or truncated.
         plain = invoke(["status"], env)
@@ -205,10 +248,7 @@ def native_cli() -> dict:
         # S05a has intentionally turned the historic S03e JSON RED into
         # a bounded GREEN. Unsupported options are now rejected BEFORE FD9;
         # the old plain stdout/rc remain; S05c1 forbids its FD9 write.
-        status_invalid = (
-            ("--help",), ("--force",), ("--json", "--json"),
-            ("--unknown",),
-        )
+        status_invalid = (("--force",), ("--json", "--json"), ("--unknown",))
         for opts in status_invalid:
             p = invoke(["status", *opts], env)
             check(p.returncode == 64 and not p.stdout.strip() and
@@ -263,20 +303,15 @@ def native_cli() -> dict:
                   locked_result.get("runtime_state") == "STOPPED" and
                   locked_result.get("authorization") == "NONE",
                   "S03E_S05A_JSON_WAITED_FOR_OR_CHANGED_FD9")
-            # Old Start/Stop/Restart still route through original FD9.
-            # No Start/Stop/Restart CAN reach the dispatcher. Launch these
-            # concurrent on the same verified BUSY lock, otherwise each
-            # native timeout would take 30 s serially.
-            blocked = [
-                ("start", "--help"),
-                ("stop", "--help"),
-                ("restart", "--help"),
-                ("start", "--force", "--force"),
-                ("stop", "--force", "--force"),
-                ("restart", "--force", "--force"),
-                ("start", "--unknown"),
-                ("stop", "--check"),
-            ]
+            # Help/invalid options must still bypass FD9 while it is held.
+            check(early_cli_contract(env, lock) == (helps, invalid),
+                  "S03E_BUSY_EARLY_CLI_CONTRACT_CHANGED")
+            check(holder.poll() is None, "S03E_FD9_OWNER_LEFT_BEFORE_DENIALS")
+            assert_foreign_same(before_config, before_ipfw)
+            # Valid Start/Stop/Restart (including explicit force) must be
+            # refused by that same real BUSY lock, not by a syntax error.
+            blocked = [(verb, *opts) for verb in ("start", "stop", "restart")
+                       for opts in ((), ("--force",))]
             pending = [subprocess.Popen(["/bin/sh", str(SERVICE), *args],
                        env=env, stdout=subprocess.PIPE,
                        stderr=subprocess.PIPE, text=True)
@@ -290,9 +325,8 @@ def native_cli() -> dict:
                                       "_".join(blocked[i])) from exc
                     check(p.returncode == 75 and
                           not out.strip() and
-                          (blocked[i][0] == "status" or
-                           "another zapret lifecycle operation is already running" in err),
-                          "S03E_OLD_CLI_LOCKS_BEFORE_PARSING_" +
+                          "another zapret lifecycle operation is already running" in err,
+                          "S03E_VALID_MUTATOR_FD9_BUSY_REFUSAL_CHANGED_" +
                           "_".join(blocked[i]) + "_rc_" + str(p.returncode))
                 check(holder.poll() is None, "S03E_FD9_OWNER_LEFT_BEFORE_DENIALS")
                 assert_foreign_same(before_config, before_ipfw)
@@ -315,18 +349,20 @@ def native_cli() -> dict:
                     holder.wait(timeout=2)
     assert_foreign_same(before_config, before_ipfw)
     result = {
-        "unsupported_global_help_and_reload_flags_rc64": len(unsupported),
+        "help_rc0_before_fd9_including_busy": helps,
+        "invalid_rc64_before_fd9_including_busy": invalid,
+        "unknown_verb_refused": True,
         "status_invalid_options_rejected_before_fd9": len(status_invalid),
         "s05a_status_json_verified_stopped_even_with_busy_fd9": True,
-        "private_real_fd9_busy_rejects_unparsed_cli_rc75": len(blocked),
+        "private_real_fd9_busy_rejects_valid_mutators_rc75": len(blocked),
         "config_ipfw_engine_unchanged": True,
         "native_gui_locale_clicks_not_claimed": True,
         "no_mutating_verb_reached_dispatch": True,
     }
-    print("S03E_NATIVE_LEGACY_PUBLIC_CLI_RED=" + json.dumps(result, sort_keys=True))
-    print("S03E_ACTUAL_ORIGINAL_SERVICE_CLI_EXPECTED_RED=PASS")
+    print("S03E_NATIVE_CURRENT_PUBLIC_CLI=" + json.dumps(result, sort_keys=True))
+    print("S03E_ACTUAL_HELP_INVALID_AND_FD9_BUSY_CONTRACT=PASS")
     print("S03E_S05A_JSON_IMPLEMENTED=1")
-    print("S03E_LEGACY_HELP_RELOAD_FORCE_NOT_IMPLEMENTED=1")
+    print("S03E_FORCE_SUCCESS_NOT_CLAIMED=1")
     return result
 
 
@@ -334,6 +370,9 @@ def main() -> None:
     source_routes()
     if sys.argv[1:] == ["--source-routes"]:
         print("S03E_SOURCE_ROUTE_ONLY_PASS")
+        return
+    if sys.argv[1:] == ["--early-cli"]:
+        portable_early_cli()
         return
     if sys.argv[1:] != ["--native"]:
         raise Refusal("S03E_USAGE_SOURCE_ROUTES_OR_NATIVE")
