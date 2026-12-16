@@ -569,7 +569,7 @@ class EpochReceipts:
     def seal_learning_pretraffic(self, queue: DurableInbox, *,
                                  workspace: Path, candidate_sha256: str,
                                  wire: str, root_gid: int, engine_uid: int,
-                                 attest) -> dict:
+                                 attest, preserved_history: tuple | None = None) -> dict:
         """Durable N-file zero-cut in the ORIGINAL epoch store; no activation.
 
         The proposed final argv must already be accompanied by the same
@@ -607,6 +607,13 @@ class EpochReceipts:
             queue._verify()
             if queue.segments():
                 raise ReceiptRefused("learning_unacknowledged_pending_before_launch")
+            if preserved_history is not None:
+                from auto_detect_learning_gc import verify_preserved_learning_history
+                if type(preserved_history) is not tuple or len(preserved_history) != 2:
+                    raise ReceiptRefused("learning_preserved_history_scope")
+                prior, history = preserved_history
+                verify_preserved_learning_history(self, queue, candidate=workspace.name,
+                    prior=prior, expected=history)
             seal = verify_seal(workspace, owner=self.uid)
             release = workspace / "release"
             original = _secure_bytes(
@@ -677,12 +684,22 @@ class EpochReceipts:
             # The same original FD9/P2a reclaims only independently qualified
             # terminal schema2/schema3 history older than the last four.
             # It never touches current producer/Found/managed/Config.
-            self.prune_completed(queue, protect=workspace.name)
+            if preserved_history is None:
+                self.prune_completed(queue, protect=workspace.name)
+            else:
+                # RUNNING rollback needs every pinned completed archive.
+                if attest() is not True:
+                    raise ReceiptRefused("learning_preserved_history_owner_changed")
+                verify_preserved_learning_history(self, queue, candidate=workspace.name,
+                    prior=prior, expected=history)
             folder = self._generation(workspace.name, create=True)
             if ((folder / "epoch.json").exists() or
                     (folder / "cursor-chain-v2").exists()):
                 raise ReceiptRefused("learning_pretraffic_epoch_already_consumed")
             _write_once(folder, "pretraffic.json", encoded, self.uid)
+            if preserved_history is not None:
+                verify_preserved_learning_history(self, queue, candidate=workspace.name,
+                    prior=prior, expected=history, seed_raw=encoded)
             return seed
         except ReceiptRefused:
             raise

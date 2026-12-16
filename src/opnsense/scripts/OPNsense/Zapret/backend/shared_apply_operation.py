@@ -669,7 +669,14 @@ def _running_found_prefix_scope(record: dict) -> bool:
 
 
 def _validate_running_learning_prepared(record: dict) -> None:
-    """Bound the new pre-cut witness; no phase may consume it as launch proof."""
+    """Strict PREPARED-only checkpoint; never a cut or rollback permit."""
+    if record.get("phase") != "prepared":
+        raise SharedOperationError("RUNNING learning PREPARED required")
+    _validate_running_learning_checkpoint(record)
+
+
+def _validate_running_learning_checkpoint(record: dict) -> None:
+    """Same durable preimage before and after the one-shot cut claim."""
     from auto_detect_learning_gc import completed_history_digest
     from auto_detect_epoch_receipts import MAX_EPOCHS
 
@@ -678,12 +685,12 @@ def _validate_running_learning_prepared(record: dict) -> None:
     old = record.get("previous_manifest", {})
     if (set(record) != {"schema", "phase", "detail", "previous", "manifest",
                         "previous_manifest", "running_predecessor"} or
-            record["phase"] != "prepared" or type(marker) is not dict or
-            set(marker) != {"schema", "state", "previous_id", "root_sha256",
+            record["phase"] not in ("prepared", "activating") or type(marker) is not dict or
+            set(marker) - {"d16", "bootstrap"} != {"schema", "state", "previous_id", "root_sha256",
                             "release_sha256", "config_sha256", "proof_sha256",
                             "producer", "history"} or
             type(marker["schema"]) is not int or marker["schema"] != 2 or
-            marker["state"] != "running-learning-prepared" or
+            marker["state"] != "running-learning-" + record["phase"] or
             type(detail) is not dict or type(prior) is not dict or
             record.get("manifest", {}).get("schema") != 2 or old.get("schema") != 1 or
             detail["page"] != "strategies" or prior["page"] != "strategies" or
@@ -737,6 +744,100 @@ def _validate_running_learning_prepared(record: dict) -> None:
             (not history[2] and history[3] != completed_history_digest(()))):
         raise SharedOperationError("invalid RUNNING learning history checkpoint")
 
+    if "bootstrap" in marker:
+        boot = marker["bootstrap"]
+        if (record["phase"] != "activating" or layout[0] not in ("absent", "empty") or
+                type(boot) is not dict or
+                boot.get("state") not in ("claimed", "provisioning", "ready", "cancelled",
+                    "closing", "erasing", "closed") or
+                ("d16" in marker and boot["state"] not in ("ready", "closing", "erasing", "closed")) or
+                (boot["state"] in ("closing", "erasing", "closed") and
+                 "d16" in marker and (type(marker["d16"]) is not dict or marker["d16"].get("state") != "cleaned"))):
+            raise SharedOperationError("invalid RUNNING learning bootstrap scope")
+        ready = boot["state"] in ("ready", "closing", "erasing", "closed")
+        parent = boot.get("parent")
+        keys = {"state", "parent", "config_raw_sha256"}
+        if ready:
+            keys.add("producer")
+        if boot["state"] in ("closing", "erasing", "closed"):
+            keys.add("close_sha256")
+            if type(boot.get("close_sha256")) is not str or not DIGEST.fullmatch(boot["close_sha256"]):
+                raise SharedOperationError("invalid RUNNING learning bootstrap close pin")
+        if boot["state"] == "closed":
+            keys.add("closed_layout")
+        if (set(boot) != keys or
+                type(boot.get("config_raw_sha256")) is not str or not DIGEST.fullmatch(boot["config_raw_sha256"]) or
+                type(parent) is not list or len(parent) != 5 or
+                any(type(n) is not int or n < 0 for n in parent) or parent[1] <= 0 or
+                not stat.S_ISDIR(parent[2]) or parent[2] & 0o022 or not parent[2] & 1 or parent[3] != 0):
+            raise SharedOperationError("invalid RUNNING learning bootstrap parent")
+        if ready:
+            base = boot["producer"]
+            if type(base) is not dict or set(base) != {"layout", "rows"}:
+                raise SharedOperationError("invalid RUNNING learning bootstrap producer")
+            fresh, fresh_rows = base["layout"], base["rows"]
+            if (type(fresh) is not list or len(fresh) != 4 or fresh[0] != "idle" or
+                    not identity(fresh[1]) or not identity(fresh[2], private=True) or
+                    not identity(fresh[3], lock=True) or
+                    (layout[0] == "empty" and fresh[1][:5] != layout[1][:5]) or
+                    type(fresh_rows) is not list or not all(type(row) is list for row in fresh_rows)):
+                raise SharedOperationError("invalid RUNNING learning bootstrap layout")
+            _running_idle_producer_digest(tuple(tuple(row) for row in fresh_rows))
+            if len({tuple(row[:2]) for row in fresh[1:] + fresh_rows}) != 5:
+                raise SharedOperationError("invalid RUNNING learning bootstrap inode set")
+            if boot["state"] == "closed":
+                closed = boot["closed_layout"]
+                if (closed != ["absent"] if layout[0] == "absent" else
+                        type(closed) is not list or len(closed) != 2 or closed[0] != "empty" or
+                        not identity(closed[1]) or closed[1][:6] != layout[1][:6]):
+                    raise SharedOperationError("invalid RUNNING learning bootstrap closed layout")
+
+    if "d16" in marker:
+        d16 = marker["d16"]
+        state = d16.get("state") if type(d16) is dict else None
+        # A fresh bootstrap base is a separate durable witness. Do not
+        # overwrite the original absent/empty preimage to enter D16.
+        base_layout = marker.get("bootstrap", {}).get("producer", producer)["layout"]
+        if (record["phase"] != "activating" or base_layout[0] != "idle" or
+                history[2] >= MAX_EPOCHS or state not in ("claimed", "seeded", "launching",
+                    "launched", "stopping", "drained", "cleaning", "cleaned")):
+            raise SharedOperationError("invalid RUNNING learning D16 scope")
+        keys = {"state"} if state == "claimed" else {"state", "seed_sha256", "seed_identity", "producer_sha256", "base_sha256",
+            "seed_layout_sha256", "seed_history_sha256"}
+        if state in ("launching", "launched", "stopping"):
+            name = "drop_sha256" if state == "launching" else "child_sha256"
+            keys.add(name)
+            if type(d16.get(name)) is not str or not DIGEST.fullmatch(d16[name]):
+                raise SharedOperationError("invalid RUNNING learning D16 launch pin")
+        if state == "cleaned":
+            keys |= {"producer_layout", "history"}
+        if set(d16) != keys:
+            raise SharedOperationError("invalid RUNNING learning D16 fields")
+        if state != "claimed":
+            seed_identity = d16["seed_identity"]
+            if (type(d16["seed_sha256"]) is not str or not DIGEST.fullmatch(d16["seed_sha256"]) or
+                    type(seed_identity) is not list or len(seed_identity) != 2 or
+                    not identity(seed_identity[0], private=True) or
+                    type(seed_identity[1]) is not list or len(seed_identity[1]) != 9 or
+                    any(type(v) is not int or v < 0 for v in seed_identity[1]) or
+                    seed_identity[1][1] <= 0 or seed_identity[1][6] != 1 or
+                    seed_identity[1][7] != 0 or not stat.S_ISREG(seed_identity[1][5]) or
+                    stat.S_IMODE(seed_identity[1][5]) != 0o600):
+                raise SharedOperationError("invalid RUNNING learning D16 seed pin")
+            if any(type(d16[key]) is not str or not DIGEST.fullmatch(d16[key])
+                    for key in ("producer_sha256", "base_sha256", "seed_layout_sha256", "seed_history_sha256")):
+                raise SharedOperationError("invalid RUNNING learning D16 producer file pin")
+        if state == "cleaned":
+            cleaned, retired = d16["producer_layout"], d16["history"]
+            if (type(cleaned) is not list or len(cleaned) != 4 or cleaned[0] != "idle" or
+                    not identity(cleaned[1]) or cleaned[1][:6] != base_layout[1][:6] or
+                    cleaned[2:] != base_layout[2:] or
+                    type(retired) is not list or len(retired) != 4 or
+                    retired[0] != history[0] or retired[2:] != history[2:] or
+                    (retired[1] is not None if history[1] is None else
+                     not identity(retired[1], private=True) or retired[1][:6] != history[1][:6])):
+                raise SharedOperationError("invalid RUNNING learning D16 cleaned pin")
+
 
 def _running_learning_prepared_pin(record: dict, proof, history: tuple) -> dict:
     """Serialize the exact joined read-only witness into the ONE WAL."""
@@ -769,7 +870,7 @@ def _validate_running_predecessor(record: dict) -> None:
         raise SharedOperationError("untrusted original RUNNING Found prefix")
     value = record["running_predecessor"]
     if type(value) is dict and value.get("schema") == 2:
-        _validate_running_learning_prepared(record)
+        _validate_running_learning_checkpoint(record)
         return
     prior = record.get("previous")
     old_pin = record.get("previous_manifest")
@@ -3193,6 +3294,54 @@ class SharedApplyOperation:
             raise SharedOperationError("RUNNING learning PREPARED readback refused")
         return result
 
+    def _transition_running_learning_cutover(self, expected: dict, proof, history: tuple,
+                                             attest, *, config_fd: int, cancel: bool) -> dict:
+        """Claim the first cut once, or close only a freshly proven zero-cut abort.
+
+        No actuator here. Lost publication replies leave the durable phase
+        authoritative; generic PREPARED/ordinary recovery cannot consume it.
+        """
+        from auto_detect_original_lock_handoff import CONFIG_PATH, assert_inherited_config_fd
+        from voice_ipfw_adapter import require_lifecycle_lock
+        from neutral_root_stage import verify_original_operation_pins
+        from shared_apply_seal import WORK
+
+        if (type(cancel) is not bool or type(config_fd) is not int or config_fd != 4 or
+                type(expected) is not dict or self.read() != expected or not callable(attest) or
+                expected.get("phase") != ("activating" if cancel else "prepared")):
+            raise SharedOperationError("RUNNING learning cut claim scope refused")
+        _validate_record(expected)
+        _validate_running_learning_checkpoint(expected)
+        original = {key: value for key, value in expected.items() if key != "running_predecessor"}
+        # Pure serialization only; never supply a projected owner to a native reader.
+        marker = _running_learning_prepared_pin({**original, "phase": "prepared"}, proof, history)
+        if cancel:
+            marker["state"] = "running-learning-activating"
+        if marker != expected["running_predecessor"]:
+            raise SharedOperationError("RUNNING learning cut claim preimage changed")
+        result = {**original, "phase": "restored" if cancel else "activating"}
+        if not cancel:
+            result["running_predecessor"] = {**marker, "state": "running-learning-activating"}
+        _validate_record(result)
+
+        def pins():
+            require_lifecycle_lock()
+            assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
+            if self.read() != expected:
+                raise SharedOperationError("RUNNING learning cut claim owner changed")
+            verify_original_operation_pins(record=expected, parent=WORK, owner_uid=self.owner)
+
+        pins()
+        if attest() != (proof, history):
+            raise SharedOperationError("RUNNING learning cut claim witness changed")
+        pins()
+        if self.read() != expected:
+            raise SharedOperationError("RUNNING learning cut claim owner changed")
+        written = self._persist_record(result)
+        if written != result or self.read() != result:
+            raise SharedOperationError("RUNNING learning cut claim readback refused")
+        return result
+
     def _record_running_bound_activated(self, record: dict, *, config_fd: int,
                                         config_digest: str, receipt, queue_fd: int | None = None) -> dict:
         """Same WAL: reversible staged RUNNING cutover, not Config authority."""
@@ -4413,6 +4562,8 @@ class SharedApplyOperation:
     def _finish_bound_inert_cold_restore(self, record: dict, attest) -> dict:
         """Existing original cold recovery; never trust legacy seal alone."""
         from neutral_schema3_quiescent_preimage import native_finish_bound_cold_restore
+        if record.get("running_predecessor", {}).get("schema") == 2:
+            raise SharedOperationError("RUNNING learning cut requires dedicated recovery")
         if self.root != DEFAULT_ROOT or self.owner != 0:
             raise SharedOperationError("bound cold restore requires native original store")
         if not callable(attest) or attest() is not True or self.read() != record:
@@ -5346,7 +5497,16 @@ def _restored_inert_shape(record: dict | None) -> bool:
                 failed["page"] != "strategies" or prior["page"] != "strategies" or
                 failed["base"] != failed["candidate"] or failed["changed_fields"] != []):
             return False
-        return (record["manifest"]["schema"] == 1 and
+        # A pristine RUNNING List→Auto abort retains the uninstalled
+        # schema2 candidate as evidence, not as the selected owner. Its
+        # original schema1 predecessor must remain eligible for the same
+        # Start/Stop preflight. Actual absence of a cut is verified below.
+        learning_abort = (record["manifest"]["schema"] == 2 and
+            "restored_remove_sha256" not in record and
+            failed["page"] == prior["page"] == "strategies" and
+            failed["changed_fields"] == ["hostlist.mode"] and
+            failed["base"] != failed["candidate"])
+        return ((record["manifest"]["schema"] == 1 or learning_abort) and
                 record["previous_manifest"]["schema"] == 1 and
                 _running_bound_page_scope(record) and
                 failed["base"] == prior["candidate"] and
@@ -5400,17 +5560,26 @@ def _observe_restored_inert_layout(record: dict) -> tuple:
     old, new = record["previous"], record["detail"]
     hashes, modes = [], []
     remove = "restored_remove_sha256" in record
+    learning_abort = record["manifest"]["schema"] == 2
     for detail, pin in ((old, record["previous_manifest"]), (new, record["manifest"])):
         root = json.loads(_verify_original_pinned_root(
             detail=detail, binding=pin, parent=WORK, owner_uid=0))
         work = WORK / detail["id"]
-        if (root["service"]["target_mode"] not in ("all", "list") or
-                type(root["service"]["enabled"]) is not bool or
-                inspect_inert_release(work / "release", owner_uid=0) != "inactive" or
+        if (type(root["service"]["enabled"]) is not bool or
                 _present(EPOCH_ROOT / detail["id"])):
+            raise SharedOperationError("restored inert sealed owner changed")
+        if learning_abort and detail == new:
+            from auto_detect_origin_map import verify_learning_promotion
+            if root["service"]["target_mode"] != "auto":
+                raise SharedOperationError("restored learning abort candidate changed")
+            verify_learning_promotion(work, detail["candidate"])
+        elif (root["service"]["target_mode"] not in ("all", "list") or
+                inspect_inert_release(work / "release", owner_uid=0) != "inactive"):
             raise SharedOperationError("restored inert sealed owner changed")
         if remove and root["service"]["enabled"] is not True:
             raise SharedOperationError("restored Remove enabled lineage changed")
+        if learning_abort and root["service"]["enabled"] is not True:
+            raise SharedOperationError("restored learning abort enabled lineage changed")
         modes.append(root["service"]["target_mode"])
         hashes.append(verify_seal(work, owner=0)["sha256"]["release"])
     if remove and modes[0] != modes[1]:
@@ -5432,6 +5601,11 @@ def _observe_restored_inert_layout(record: dict) -> tuple:
         raise SharedOperationError("restored inert archived stage changed")
     if remove and trees[1:3] != (None, None):
         raise SharedOperationError("restored Remove atomic residue not closed")
+    # Only the existing PREPARED-only abort is qualified so far. Physical
+    # cross-schema rollback must prove and close its own artifacts before
+    # being admitted here; an exact retained backup alone is not enough.
+    if learning_abort and (trees != (hashes[0], None, None, None) or _present(archived)):
+        raise SharedOperationError("restored learning abort has physical residue")
     return trees
 
 
@@ -11166,9 +11340,11 @@ def main(argv: list[str]) -> int:
                       " " + previous["id"] + " " + previous["page"])
             elif ("running_predecessor" in record and
                   record["running_predecessor"].get("schema") == 2):
-                # A pre-cut pin is not ACTIVATING. Boot must use the exact
-                # original PREPARED abort, never the older RUNNING actuator.
-                _validate_running_learning_prepared(record)
+                # Once the cut has been claimed, a seal-only PREPARED abort
+                # or older schema1 recovery must never select the old owner.
+                _validate_running_learning_checkpoint(record)
+                if record["phase"] != "prepared":
+                    raise SharedOperationError("RUNNING learning cut requires dedicated recovery")
                 detail = record["detail"]
                 print("prepared " + detail["id"] + " " + detail["page"])
             elif "running_predecessor" in record:

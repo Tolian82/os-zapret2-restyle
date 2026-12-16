@@ -4609,6 +4609,7 @@ def _running_trace_refusal(error: BaseException) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
+    import subprocess
     argv = sys.argv[1:] if argv is None else argv
     if argv and argv[0] in ("write-changed-auto-handoff-locked", "confirm-changed-auto-config-locked",
                             "recover-changed-auto-config-locked", "guard-changed-auto-restore-shell"):
@@ -5072,6 +5073,45 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         except (ValueError, RuntimeError, OSError, KeyError, TypeError):
             print("ERROR: original RUNNING bound recovery refused", file=sys.stderr)
+            return 69
+    if argv and argv[0] in ("running-learning-prepare-locked", "running-learning-launch-locked",
+                            "running-learning-abort-locked"):
+        if len(argv) not in (3, 4) or (len(argv) == 4 and argv[3] != "--inherited-queue"):
+            return 64
+        try:
+            from neutral_shared_apply_source_gate import native_running_learning_step_locked
+            step = argv[0].removeprefix("running-learning-").removesuffix("-locked")
+            result = native_running_learning_step_locked(step, argv[1], argv[2],
+                sys.stdin.buffer if step == "prepare" else None,
+                config_fd=4, queue_fd=3 if len(argv) == 4 else None)
+            print(json.dumps({"result": result, "id": argv[1]}, separators=(",", ":")))
+            return 0
+        except (ValueError, RuntimeError, OSError, KeyError, TypeError, subprocess.SubprocessError):
+            print("ERROR: original RUNNING learning step requires review", file=sys.stderr)
+            return 70
+    if argv and argv[0] == "claim-running-learning-d16-shell":
+        if len(argv) != 5 or argv[1] not in ("launch", "stop") or argv[4] != "--inherited-queue":
+            return 64
+        try:
+            from neutral_shared_apply_source_gate import native_claim_running_learning_d16_shell_locked
+            claim = native_claim_running_learning_d16_shell_locked(argv[2], argv[3], argv[1],
+                config_fd=4, queue_fd=3)
+            print(argv[1] + "=" + claim)
+            return 0
+        except (ValueError, RuntimeError, OSError, KeyError, TypeError, subprocess.SubprocessError):
+            print("ERROR: original RUNNING learning D16 claim refused", file=sys.stderr)
+            return 69
+    if argv and argv[0] == "guard-running-learning-d15-shell":
+        if len(argv) not in (4, 5) or (len(argv) == 5 and argv[4] != "--inherited-queue"):
+            return 64
+        try:
+            from neutral_schema3_previous_physical import native_guard_running_learning_install_shell_locked
+            candidate = native_guard_running_learning_install_shell_locked(argv[2], argv[3], argv[1],
+                config_fd=4, queue_fd=3 if len(argv) == 5 else None)
+            print("running-learning-d15-shell=" + candidate)
+            return 0
+        except (ValueError, RuntimeError, OSError, KeyError, TypeError):
+            print("ERROR: original RUNNING learning D15 shell guard refused", file=sys.stderr)
             return 69
     if argv and argv[0] == "guard-running-bound-shell":
         if len(argv) not in (4, 5) or (len(argv) == 5 and argv[4] != "--inherited-queue"):

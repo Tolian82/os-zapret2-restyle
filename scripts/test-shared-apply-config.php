@@ -118,6 +118,61 @@ $optionModel['hostlist']['mode']=[
     'list'=>['value'=>'list','selected'=>1],
     'auto'=>['value'=>'auto','selected'=>0],
 ];
+// Original RUNNING -> Auto handoff must be read-only even on short/foreign replies.
+$learningStep = new \ReflectionMethod(Worker::class, 'runRunningLearningStep');
+$learningPlan = SettingsApply::prepareStrategies($optionModel,
+    ['hostlist'=>['mode'=>'auto']], '91.108.0.0/16');
+$learningPlan['page']='strategies';
+foreach (['prepare','launch','abort','stale','extra','off','bad-reply','invalid-model','late-drift'] as $fault) {
+    $fixture = new class {
+        public bool $held=false;
+        public function lock(): void { must(!$this->held,'nested learning Config'); $this->held=true; }
+        public function unlock(): void { must($this->held,'lost learning Config'); $this->held=false; }
+        public function save(): void { must(false,'D16 must not save'); }
+    };
+    $current=$optionModel;
+    $form=$learningPlan;
+    if ($fault==='stale') $current['general']['divertport']='880';
+    if ($fault==='extra') $form['changed_fields'][]='general.enabled';
+    if ($fault==='off') $form['candidate']['general']['enabled']='0';
+    $step=in_array($fault, ['prepare','launch','abort'], true) ? $fault : 'prepare';
+    $calls=0;
+    $modelFactory=static function () use (&$current,$fixture,$fault) {
+        must($fixture->held,'learning Model outside FD4');
+        return new class($current,$fault) {
+            public function __construct(private array $values, private string $fault) {}
+            public function getNodes(): array { return $this->values; }
+            public function setNodeByReference($name,$value): bool {
+                return $name==='hostlist.mode' && $value==='auto';
+            }
+            public function performValidation($full): array {
+                return $this->fault==='invalid-model' ? ['bad'] : [];
+            }
+        };
+    };
+    $expect=['prepare'=>'installed','launch'=>'launched','abort'=>'restored'][$step];
+    $joinLearning=static function ($mode, $witness) use (
+            $fixture,$step,$form,$id,$fault,&$current,&$calls,$expect) {
+        ++$calls;
+        $configPin=hash('sha256',implode("\0",['strategies',$form['dependencies'],
+            \OPNsense\Zapret\Api\VoiceSettingsSnapshot::digest($form['candidate']),
+            str_repeat('c',64),'hostlist.mode']));
+        must($fixture->held && $mode==='running-learning-'.$step.'-locked' &&
+            $witness===hash('sha256',$configPin."\0".$form['dependencies']),'learning Config witness');
+        if ($fault==='late-drift') $current['general']['divertport']='881';
+        return ['result'=>$fault==='bad-reply' ? 'committed' : $expect,'id'=>$id];
+    };
+    $invokeLearning=static fn()=>$learningStep->invoke(null,'running-learning-'.$step,
+        $form,str_repeat('c',64),$id,$fixture,$modelFactory,$joinLearning,true);
+    if ($fault===$step) {
+        must($invokeLearning()===['result'=>$expect,'id'=>$id],'learning step receipt');
+    } else {
+        denies($invokeLearning);
+    }
+    must(!$fixture->held && $calls===(in_array($fault, ['stale','extra','off','invalid-model'],true)?0:1),
+        'learning lock lifetime or unexpected child');
+}
+echo "S14_RUNNING_LEARNING_LOCKED_CONFIG=PASS\n";
 $unchangedForm=[
     'general'=>['waninterface'=>'WAN'],
     'hostlist'=>['mode'=>'list','telegramips'=>'91.108.0.0/16'],
@@ -489,7 +544,14 @@ try {
     foreach ($originalEnv as $key=>$value) putenv($value===false?$key:$key.'='.$value);
 }
 // Wrong queue/page/shape must refuse before any native Config load.
-foreach ([['auto-remove-recovery-join',$id,'strategies'],
+foreach ([['running-learning-launch',$id,'strategies'],
+          ['running-learning-launch',$id,'strategies','--queue-fd=9'],
+          ['running-learning-launch',$id,'voice','--queue-fd=3'],
+          ['running-learning-prepare',$id,'strategies','--queue-fd=2'],
+          ['running-learning-abort',$id,'strategies','--queue-fd=1025'],
+          ['running-learning-prepare',$id,'voice'],
+          ['running-learning-save',$id,'strategies','--queue-fd=3'],
+          ['auto-remove-recovery-join',$id,'strategies'],
           ['auto-remove-recovery-join',$id,'strategies','--queue-fd=4'],
           ['auto-remove-recovery-join',$id,'voice','--queue-fd=3'],
           ['auto-remove-recovery-join',$id,'strategies','--queue-fd=3','foreign'],
@@ -504,7 +566,7 @@ foreach ([['auto-remove-recovery-join',$id,'strategies'],
           ['auto-remove-cold-retry',$id,'voice','--queue-fd=3'],
           ['auto-remove-cold-retry',$id,'strategies','--queue-fd=3','foreign']] as $args) {
     must(Worker::main(array_merge(['shared_apply_config.php'],$args))===64,
-        'Auto Remove joined private CLI accepted foreign descriptor/page');
+        'Private CLI accepted foreign descriptor/page');
 }
 // A non-FD3 outer handoff is valid syntax, not native authority.
 // On Linux it must still stop at the existing BSD/root/FD9 gate.

@@ -5280,7 +5280,7 @@ shared_apply_resume_running_service "$PENDING" "$VERB"
             store._persist_record.assert_not_called()
 
     def test_s14_running_list_to_auto_original_semantic_restart_only(self):
-        """Two genuine original builds; native readers modeled, no actuator.
+        """Two genuine original builds; native readers and shell transport modeled.
 
         Preserve the reusable S08d/P2e semantics for the future original
         cross-schema transaction. This is not a native activation witness.
@@ -5378,6 +5378,83 @@ shared_apply_resume_running_service "$PENDING" "$VERB"
             locked = LockedRunningPredecessor(new.generation, old.generation,
                 "8" * 64, base, old_release, token, None)
             stack.enter_context(patch("auto_detect_original_lock_handoff.assert_inherited_config_fd"))
+            # Use the original physical observer with the actual two generated
+            # firewall manifests. Only FreeBSD process/kernel/WAN and root
+            # pin readers are modeled. No actuator, no new queue or writer.
+            import neutral_schema3_previous_physical as phys
+            import voice_ipfw_adapter as ipfw
+            from tempfile import TemporaryDirectory
+            from shutil import copytree
+            native_observe = phys.attest_bound_running_predecessor_under_fd9
+            uid = os.getuid()
+            old_manifest = ipfw.shared_release_manifest(old_fixture.work / "release")
+            new_manifest = ipfw.shared_release_manifest(new_fixture.work / "release")
+            self.assertNotEqual(old_manifest["rules"], new_manifest["rules"])
+            class WorkRoots(type(Path())):
+                def __truediv__(self, generation):
+                    return {old.generation: old_fixture.work, new.generation: new_fixture.work}[generation]
+            with TemporaryDirectory() as directory, ExitStack() as native:
+                active = Path(directory) / "runtime-v2"
+                copytree(old_fixture.work / "release", active)
+                original_tree = phys._full_prior_tree
+                original_bytes = phys._secure_bytes
+                from auto_detect_minute import inspect_inert_release
+                native.enter_context(patch.object(phys, "WORK", WorkRoots()))
+                native.enter_context(patch.object(phys, "COMMON_ACTIVE", active))
+                native.enter_context(patch.object(phys, "require_lifecycle_lock"))
+                native.enter_context(patch.object(phys, "SharedApplyOperation", return_value=store))
+                native.enter_context(patch("neutral_root_stage.verify_original_operation_pins"))
+                roots = native.enter_context(patch("neutral_root_stage._verify_original_pinned_root",
+                    side_effect=lambda *, detail, **kw: json.dumps({"schema": 1 if detail["id"] == old.generation else 2,
+                        "generation": detail["id"], "service": {"enabled": True,
+                        "target_mode": "list" if detail["id"] == old.generation else "auto"}}).encode()))
+                native.enter_context(patch.object(phys, "_full_prior_tree",
+                    side_effect=lambda work, active, owner_uid: original_tree(work, active, uid)))
+                native.enter_context(patch.object(phys, "_secure_bytes",
+                    side_effect=lambda path, limit, owner_uid: original_bytes(path, limit, uid)))
+                native.enter_context(patch("auto_detect_minute.inspect_inert_release",
+                    side_effect=lambda release, owner_uid: inspect_inert_release(release, owner_uid=uid)))
+                native.enter_context(patch.object(phys, "_running_native", return_value=token))
+                wan = native.enter_context(patch("neutral_schema3_saved_wan_preimage._native_wan_locked", return_value="lo0"))
+                policy = native.enter_context(patch.object(phys, "_run", return_value="1\n"))
+                adapter = Mock(rule_base=19000, rule_max=19099)
+                adapter.list_rules.return_value = old_manifest["rules"]
+                adapter.get_table.side_effect = lambda name: old_manifest["tables"].get(name)
+                native.enter_context(patch.object(ipfw, "FreeBSDIPFWAdapter", return_value=adapter))
+                def pre_cut(**kwargs):
+                    return native_observe(record, preimage=physical, config_fd=4,
+                        config_digest=base, learning_cutover=True, **kwargs)
+                self.assertEqual(pre_cut(), locked)
+                adapter.list_rules.assert_called_with(19000, 19099)
+                wan.assert_called_with(4)
+                for bad_wan in ("em1", None):
+                    wan.return_value = bad_wan
+                    with self.assertRaises(phys.PreviousPhysicalRefused):
+                        pre_cut()
+                wan.return_value = "lo0"
+                policy.return_value = "0\n"
+                with self.assertRaises(phys.PreviousPhysicalRefused):
+                    pre_cut()
+                policy.return_value = "1\n"
+                adapter.list_rules.return_value = new_manifest["rules"]
+                with self.assertRaises(phys.PreviousPhysicalRefused):
+                    pre_cut()
+                adapter.list_rules.return_value = old_manifest["rules"]
+                for residue in (active.parent / ("." + active.name + ".stage." + new.generation),
+                        active.parent / ("." + active.name + ".old." + new.generation),
+                        active.parent / ("." + active.name + ".stage.123"),
+                        active.with_name("runtime-v2-backups") / (active.name + "-" + new.generation)):
+                    residue.mkdir(parents=True)
+                    with self.assertRaises(phys.PreviousPhysicalRefused):
+                        pre_cut()
+                    residue.rmdir()
+                self.assertEqual(pre_cut(), locked)
+                roots.side_effect = lambda *, detail, **kw: json.dumps({"schema": 1 if detail["id"] == old.generation else 2,
+                    "generation": detail["id"], "service": {"enabled": True,"target_mode": "list"}}).encode()
+                with self.assertRaises(phys.PreviousPhysicalRefused):
+                    pre_cut()
+                self.assertTrue(all(call[0] in ("list_rules", "get_table")
+                                    for call in adapter.method_calls))
             fresh = stack.enter_context(patch.object(gate, "native_original_bound_effective_fd9",
                 return_value=new))
             bound = stack.enter_context(patch(
@@ -5450,6 +5527,7 @@ shared_apply_resume_running_service "$PENDING" "$VERB"
             self.assertTrue(all(call.args == (3,) for call in queue.inherited_exclusive.call_args_list))
             # The inert old-owner observer is NOT the schema2 ACK-preview route.
             self.assertNotIn("queue_fd", bound.call_args.kwargs)
+            self.assertIs(bound.call_args.kwargs["learning_cutover"], True)
             queue.exclusive.assert_not_called()
             for bad in (dict(queue_fd=3), dict(idle_pin=idle_pin),
                         dict(queue_fd=4, idle_pin=idle_pin), dict(queue_fd=9, idle_pin=idle_pin),
@@ -5540,6 +5618,88 @@ shared_apply_resume_running_service "$PENDING" "$VERB"
                 ("idle",root_id,pending_id,lock_id))
             histories=(("absent",None,0,completed_history_digest(())),
                        ("completed",(7,20,stat.S_IFDIR|0o700,0,0,3,10,11),1,"a"*64))
+            # Exercise the parent across each PHP lifetime. Only the child
+            # transport and original queue readers are modeled in this section.
+            from contextlib import contextmanager
+            from types import SimpleNamespace
+            queue.locked_fd = 7
+            queue.exclusive.side_effect = lambda *, existing_only: nullcontext()
+            for existing in (True,False):
+                for fault in ("none","lost-launch","foreign-response","in-flight","after-launch"):
+                    calls = []
+                    store.read.return_value = full
+                    def image(state=None, boot=None):
+                        marker = {"schema":2}
+                        if state:
+                            marker["d16"] = {"state":state}
+                        if boot:
+                            marker["bootstrap"] = {"state":boot}
+                        return {**full,"phase":"activating","running_predecessor":marker}
+                    @contextmanager
+                    def fresh(operation, *, claim):
+                        self.assertEqual(claim, image(boot="claimed"))
+                        calls.append("acquire")
+                        store.read.return_value = image(boot="ready")
+                        try:
+                            yield SimpleNamespace(locked_fd=3)
+                        finally:
+                            calls.append("release")
+                    def close(operation, *, claim):
+                        self.assertEqual(claim,image("cleaned","closing"))
+                        self.assertEqual(calls[-1],"release")
+                        calls.append("close")
+                        store.read.return_value=image("cleaned","closed")
+                    def child(command, *, pass_fds, input_data, **kw):
+                        action=command[2].removeprefix("running-learning-")
+                        self.assertEqual(command[3:5],[new.generation,"strategies"])
+                        fd = 7 if existing else (3 if "acquire" in calls and "release" not in calls else None)
+                        self.assertEqual(pass_fds,(9,fd) if fd else (9,))
+                        self.assertEqual(command[5:], ["--queue-fd="+str(fd)] if fd else [])
+                        calls.append(action)
+                        if action=="prepare":
+                            self.assertEqual(input_data,gate._managed_handoff_wire(new,proposal,raw,
+                                running=True,idle_pin=idle_pin if existing else None))
+                            store.read.return_value=image(boot=None if existing else "claimed")
+                            result="installed" if existing else "claimed"
+                        else:
+                            self.assertIsNone(input_data)
+                            if action=="launch":
+                                store.read.return_value=image(
+                                    "launching" if fault=="in-flight" else "launched",None if existing else "ready")
+                                if fault in ("lost-launch","in-flight"):
+                                    raise OSError("joined receipt lost")
+                                result="committed" if fault=="foreign-response" else "launched"
+                            elif fd==3:
+                                store.read.return_value=image("cleaned","closing")
+                                result="closing"
+                            else:
+                                store.read.return_value={**full,"phase":"restored"}
+                                result="restored"
+                        reply=json.dumps({"result":result,"id":new.generation},separators=(",",":"))
+                        return SimpleNamespace(returncode=0,stdout=(reply+"\n").encode())
+                    with patch.object(cold,"_run_bound_restore_joined",side_effect=child), \
+                            patch.object(gate,"native_prepare_running_learning_bootstrap_fd9",fresh), \
+                            patch.object(gate,"native_close_running_learning_bootstrap_fd9",close):
+                        def attempt():
+                            with gate.native_running_learning_engine_fd9(new.generation,raw,
+                                    source=new,semantic=proposal,idle=rows if existing else None) as running_image:
+                                self.assertIn(fault,("none","after-launch"))
+                                self.assertEqual(running_image,store.read())
+                                if fault=="after-launch":
+                                    raise OSError("failure after launch")
+                        if fault=="none":
+                            attempt()
+                        else:
+                            with self.assertRaises((OSError,OriginalSourceGateRefused)):
+                                attempt()
+                        if fault=="in-flight":
+                            self.assertNotIn("abort",calls)
+                            self.assertEqual(store.read()["running_predecessor"]["d16"]["state"],"launching")
+                        else:
+                            self.assertEqual(calls,["prepare","launch","abort"] if existing else
+                                ["prepare","acquire","launch","abort","release","close","abort"])
+                            self.assertEqual(store.read(),{**full,"phase":"restored"})
+            store.read.return_value=record
             for queue_args, expected_history in (({},histories[0]),
                     ({"queue_fd":3,"idle_pin":idle_pin},histories[1])):
                 with TemporaryDirectory() as directory, ExitStack() as joined:
@@ -5571,8 +5731,397 @@ shared_apply_resume_running_service "$PENDING" "$VERB"
                                         for call in hist.call_args_list))
                     with self.assertRaises(OriginalSourceGateRefused):
                         checkpoint()
-                    self.assertEqual(real.recover_prepared(new.generation,lambda:True),
-                                     {**full,"phase":"restored"})
+                    # The next physical coordinator must freshly compare the
+                    # durable pre-cut witness, without re-publishing it or
+                    # treating it as permission to act. Real original WAL.
+                    raw_wal = (real.root / "operation.json").read_bytes()
+                    def reattest():
+                        return gate.native_reattest_running_learning_prepared_fd9(
+                            new.generation, raw, source=new, semantic=proposal,
+                            config_fd=4, config_digest=base, **queue_args)
+                    with patch.object(real, "_persist_record", wraps=real._persist_record) as persist:
+                        self.assertEqual(reattest(), (written, observed, history))
+                        hist.return_value = histories[1] if history == histories[0] else histories[0]
+                        with self.assertRaises(OriginalSourceGateRefused):
+                            reattest()
+                        hist.return_value = history
+                        # A valid but different history must also refuse,
+                        # including a change between complete observations.
+                        changed_history = (("empty", root_id, 0, completed_history_digest(()))
+                            if history == histories[0] else (*history[:-1], "b" * 64))
+                        hist.return_value = changed_history
+                        with self.assertRaises(OriginalSourceGateRefused):
+                            reattest()
+                        hist.return_value = history
+                        hist.side_effect = [history, changed_history]
+                        with self.assertRaises(OriginalSourceGateRefused):
+                            reattest()
+                        hist.side_effect = None
+                        with self.assertRaises(OriginalSourceGateRefused):
+                            recheck(learning_cutover=True, **queue_args)
+                        original_exe = exe.return_value
+                        exe.return_value = (*original_exe[:-1], "b" * 64)
+                        with self.assertRaises(OriginalSourceGateRefused):
+                            reattest()
+                        exe.return_value = original_exe
+                        original_layout = layout.side_effect
+                        layout.side_effect = lambda root, fd: (
+                            ("empty", root_id) if fd is None else
+                            ("idle", root_id, pending_id, (*lock_id[:-1], 12)))
+                        with self.assertRaises(OriginalSourceGateRefused):
+                            reattest()
+                        layout.side_effect = original_layout
+                        self.assertEqual(reattest(), (written, observed, history))
+                        persist.assert_not_called()
+                    self.assertEqual((real.root / "operation.json").read_bytes(), raw_wal)
+                    # Durable first cut claim must be distinct from PREPARED.
+                    # No old physical or recovery route may consume it.
+                    def transition(*, cancel=False):
+                        return gate.native_transition_running_learning_cutover_fd9(
+                            new.generation, raw, source=new, semantic=proposal,
+                            config_fd=4, config_digest=base, cancel=cancel, **queue_args)
+                    hist.return_value = changed_history
+                    with self.assertRaises((OriginalSourceGateRefused, SharedOperationError)):
+                        transition()
+                    hist.return_value = history
+                    self.assertEqual(real.read(), written)
+                    claimed, cut_proof, cut_history = transition()
+                    self.assertEqual(claimed, {**written, "phase": "activating",
+                        "running_predecessor": {**written["running_predecessor"],
+                            "state": "running-learning-activating"}})
+                    self.assertEqual((cut_proof, cut_history), (observed, history))
+                    self.assertEqual(real.read(), claimed)
+                    self.assertIsNone(journal.committed_owner(claimed))
+                    self.assertFalse(journal.native_lifecycle_gate("common-apply", root=real.root)["safe_to_mutate"])
+                    from contextlib import redirect_stdout, redirect_stderr
+                    from io import StringIO
+                    out, err = StringIO(), StringIO()
+                    with redirect_stdout(out), redirect_stderr(err):
+                        self.assertNotEqual(journal.main(["shared_apply_operation.py", "inspect"]), 0)
+                    self.assertEqual(out.getvalue(), "")
+                    self.assertIn("requires dedicated recovery", err.getvalue())
+                    for phase, marker in (("prepared", claimed["running_predecessor"]),
+                            ("activating", written["running_predecessor"]),
+                            ("activated", claimed["running_predecessor"])):
+                        with self.assertRaises(SharedOperationError):
+                            journal._validate_record({**claimed, "phase": phase, "running_predecessor": marker})
+                    # Reject the old shell-facing physical observer before
+                    # it can see or mutate any runtime state.
+                    with self.assertRaises(phys.PreviousPhysicalRefused):
+                        phys.attest_running_bound_cutover_locked(claimed, config_fd=4,
+                            config_digest=base, stage="before")
+                    for action in (lambda: transition(), lambda: reattest(),
+                            lambda: real.recover_prepared(new.generation, lambda: True),
+                            lambda: real.advance("restored", full["detail"]),
+                            lambda: real._advance_bound_ordinary("activated", claimed, lambda: True),
+                            lambda: real.recover_activating_pristine(new.generation, old.generation, lambda: True)):
+                        with self.assertRaises((OriginalSourceGateRefused, SharedOperationError)):
+                            action()
+                    # Exercise the original D15 physical segment on the two
+                    # real sealed trees and WAL. Native process/kernel/Config
+                    # observations and the joined shell transport are modeled.
+                    from shutil import copytree, rmtree
+                    from types import SimpleNamespace
+                    active_d15 = Path(directory) / "d15" / "runtime-v2"
+                    active_d15.parent.mkdir()
+                    copytree(old_fixture.work / "release", active_d15)
+                    backup_d15 = active_d15.with_name("runtime-v2-backups") / (active_d15.name + "-" + new.generation)
+                    orig_tree, orig_bytes = phys._full_prior_tree, phys._secure_bytes
+                    orig_seal, orig_promotion = phys.verify_seal, origin.verify_learning_promotion
+                    orig_trees = cold._cold_recovery_trees
+                    uid = os.getuid()
+                    def promotion(work, digest):
+                        with patch.object(os, "geteuid", return_value=uid):
+                            return orig_promotion(work, digest)
+                    with ExitStack() as d15:
+                        d15.enter_context(patch.object(phys, "WORK", WorkRoots()))
+                        d15.enter_context(patch.object(phys, "COMMON_ACTIVE", active_d15))
+                        d15.enter_context(patch.object(phys, "SharedApplyOperation", return_value=real))
+                        d15.enter_context(patch.object(phys, "require_lifecycle_lock"))
+                        d15.enter_context(patch.object(phys, "_full_prior_tree",
+                            side_effect=lambda work, active, owner_uid: orig_tree(work, active, uid)))
+                        d15.enter_context(patch.object(phys, "_secure_bytes",
+                            side_effect=lambda path, limit, owner_uid: orig_bytes(path, limit, uid)))
+                        d15.enter_context(patch.object(phys, "verify_seal",
+                            side_effect=lambda work, owner: orig_seal(work, owner=uid)))
+                        d15.enter_context(patch.object(cold, "_cold_recovery_trees",
+                            side_effect=lambda *a, **kw: orig_trees(*a, **{**kw, "owner_uid": uid})))
+                        d15.enter_context(patch.object(origin, "verify_learning_promotion", side_effect=promotion))
+                        d15.enter_context(patch("auto_detect_minute.inspect_inert_release",
+                            side_effect=lambda release, owner_uid: inspect_inert_release(release, owner_uid=uid)))
+                        d15.enter_context(patch("neutral_root_stage._verify_original_pinned_root",
+                            side_effect=lambda *, detail, **kw: json.dumps({"schema": 1 if detail["id"] == old.generation else 2,
+                                "generation": detail["id"], "service": {"enabled": True,
+                                "target_mode": "list" if detail["id"] == old.generation else "auto"}}).encode()))
+                        d15.enter_context(patch("neutral_schema3_saved_wan_preimage._native_wan_locked", return_value="lo0"))
+                        d15.enter_context(patch.object(phys, "_run", return_value="1\n"))
+                        adapter = Mock(rule_base=19000, rule_max=19099)
+                        adapter.list_rules.return_value = old_manifest["rules"]
+                        adapter.get_table.side_effect = lambda name: old_manifest["tables"].get(name)
+                        d15.enter_context(patch.object(ipfw, "FreeBSDIPFWAdapter", return_value=adapter))
+                        zero = d15.enter_context(patch.object(cold, "_zero_processes"))
+                        plan_hash = orig_seal(new_fixture.work, owner=uid)["sha256"]["plan.json"]
+                        witness = journal._config_observation_witness(full["detail"], plan_hash, base)
+                        qargs = {"queue_fd": 3} if queue_args else {}
+                        def attest(stage, proof=witness):
+                            return phys.attest_running_learning_install_locked(claimed,
+                                config_fd=4, witness=proof, stage=stage, **qargs)
+                        self.assertEqual(attest("before"), observed.owner)
+                        with self.assertRaises(phys.PreviousPhysicalRefused):
+                            attest("before", "0" * 64)
+                        with self.assertRaises((ValueError, RuntimeError, OSError)):
+                            attest("prelaunch")
+                        before_wal = real.read()
+                        # A fresh PREPARED claim is the only install entry.
+                        # Exercise the actual coordinator and its actual
+                        # guard; substitute only the joined shell transport.
+                        def install(proof=witness):
+                            return gate.native_install_running_learning_prelaunch_fd9(new.generation,
+                                proof, raw, source=new, semantic=proposal,
+                                config_fd=4, config_digest=base, **queue_args)
+                        d15.enter_context(patch.object(gate, "verify_seal",
+                            side_effect=lambda work, owner: orig_seal(work, owner=uid)))
+                        d15.enter_context(patch("shared_apply_seal.WORK", WorkRoots()))
+                        real._persist_record(written)
+                        with self.assertRaises(OriginalSourceGateRefused):
+                            install("0" * 64)
+                        self.assertEqual(real.read(), written)
+                        if queue_args:
+                            with patch("auto_detect_epoch_receipts.MAX_EPOCHS", history[2]), \
+                                    patch.object(gate, "native_transition_running_learning_cutover_fd9") as cut:
+                                with self.assertRaisesRegex(OriginalSourceGateRefused,
+                                        "S14_RUNNING_LEARNING_HISTORY_CAPACITY"):
+                                    install()
+                                cut.assert_not_called()
+                            self.assertEqual(real.read(), written)
+                        def install_shell(command, **kw):
+                            self.assertEqual(command[-(4 if queue_args else 3):],
+                                ("prepare", new.generation, witness) + (("--inherited-queue",) if queue_args else ()))
+                            self.assertEqual(kw["pass_fds"], (9,4,3) if queue_args else (9,4))
+                            self.assertEqual(phys.native_guard_running_learning_install_shell_locked(
+                                new.generation, witness, "prepare", config_fd=4, **qargs), wanted)
+                            backup_d15.parent.mkdir(exist_ok=True)
+                            active_d15.rename(backup_d15)
+                            copytree(new_fixture.work / "release", active_d15)
+                            return SimpleNamespace(returncode=0, stdout=b"running-learning-d15=installed\n")
+                        runner = d15.enter_context(patch.object(cold, "_run_bound_restore_joined",
+                            side_effect=OSError("lost shell reply before mutation")))
+                        with self.assertRaises(OSError):
+                            install()
+                        self.assertEqual(real.read(), claimed)
+                        with self.assertRaises(OriginalSourceGateRefused):
+                            install()
+                        runner.assert_called_once()
+                        with patch.object(gate, "_fsync_running_learning_config", return_value=None):
+                            self.assertEqual(gate.native_restore_running_learning_install_fd9(new.generation,
+                                witness, config_fd=4, **qargs), {**full, "phase": "restored"})
+                        runner.assert_called_once()
+                        real._persist_record(written)
+                        runner.reset_mock()
+                        runner.side_effect = install_shell
+                        # The PHP child receives observations only. Reconstruct the
+                        # effective decision from both bound roots before the first cut.
+                        from io import BytesIO
+                        real._persist_record(full)
+                        wire = gate._managed_handoff_wire(new, proposal, raw, running=True,
+                            idle_pin=queue_args.get("idle_pin"))
+                        d15.enter_context(patch("auto_detect_owner._observe_managed_config_image",
+                            return_value=("model", base)))
+                        def joined_prepare(data=wire, digest=witness, **fds):
+                            return gate.native_running_learning_step_locked("prepare",
+                                new.generation, digest, BytesIO(data), config_fd=4, **fds)
+                        for data, digest, fds in (
+                                (wire, "0"*64, qargs), (b" " + wire, witness, qargs),
+                                (wire.replace(b'"source":"', b'"source":"0'), witness, qargs),
+                                (wire, witness, {} if queue_args else {"queue_fd":3})):
+                            with self.assertRaises((ValueError,RuntimeError)):
+                                joined_prepare(data, digest, **fds)
+                            self.assertEqual(real.read(), full)
+                            runner.assert_not_called()
+                        with patch.object(gate, "native_claim_running_learning_bootstrap_fd9",
+                                return_value=claimed) as bootstrap:
+                            self.assertEqual(joined_prepare(**qargs), "installed" if queue_args else "claimed")
+                            self.assertEqual(bootstrap.call_count, int(not queue_args))
+                        self.assertEqual(real.read(), claimed)
+                        with self.assertRaises(OriginalSourceGateRefused):
+                            joined_prepare(**qargs)
+                        ready = attest("prelaunch")
+                        runner.assert_called_once()
+                        self.assertEqual(ready, attest("prelaunch"))
+                        with self.assertRaises(OriginalSourceGateRefused):
+                            install()
+                        runner.assert_called_once()
+                        self.assertIsNone(ready.running)
+                        self.assertEqual(ready.backup_sha256, old_release)
+                        zero.assert_called()
+                        with self.assertRaises((ValueError, RuntimeError, OSError)):
+                            attest("before")
+                        hist.return_value = changed_history
+                        with self.assertRaises((ValueError, RuntimeError, OSError)):
+                            attest("prelaunch")
+                        hist.return_value = history
+                        self.assertEqual(real.read(), before_wal)
+                        # Original shell restoration must be called once,
+                        # only for this exact quiescent D15 image. The final
+                        # original owner may have a different process birth.
+                        new_token = replace(token, pid=5433, started="restored-child-birth",
+                                            monitor_pid=6544, monitor_started="restored-monitor-birth")
+                        def restore_shell(command, **kw):
+                            self.assertEqual(command[-(4 if queue_args else 3):],
+                                ("restore", new.generation, witness) + (("--inherited-queue",) if queue_args else ()))
+                            self.assertEqual(kw["pass_fds"], (9,4,3) if queue_args else (9,4))
+                            self.assertEqual(attest("prelaunch"), ready)
+                            rmtree(active_d15)
+                            backup_d15.rename(active_d15)
+                            running.return_value = new_token
+                            return SimpleNamespace(returncode=0, stdout=b"running-learning-d15=restored\n")
+                        runner.reset_mock()
+                        # Lost reply after physical restore must not cause
+                        # a second Start. Exercise this with the empty layout;
+                        # the retained P2a layout exercises the normal reply.
+                        def lost_restore(command, **kw):
+                            restore_shell(command, **kw)
+                            raise OSError("lost shell restore reply")
+                        runner.side_effect = restore_shell if queue_args else lost_restore
+                        # The coordinator's Config FD4 is modeled, not a
+                        # real Config write; WAL persistence still fsyncs.
+                        with patch.object(gate, "_fsync_running_learning_config", return_value=None):
+                            if not queue_args:
+                                with self.assertRaises(OSError):
+                                    gate.native_restore_running_learning_install_fd9(new.generation,
+                                        witness, config_fd=4, **qargs)
+                                self.assertEqual(real.read(), claimed)
+                            result = gate.native_restore_running_learning_install_fd9(new.generation,
+                                witness, config_fd=4, **qargs)
+                        self.assertEqual(result, {**full, "phase": "restored"})
+                        self.assertEqual(real.read(), result)
+                        runner.assert_called_once()
+                        self.assertEqual(running.return_value, new_token)
+                        # A failed or restored attempt cannot replay the
+                        # physical install under the old durable claim.
+                        with self.assertRaises((ValueError, RuntimeError, OSError)):
+                            attest("before")
+                        self.assertTrue(all(call[0] in ("list_rules", "get_table") for call in adapter.method_calls))
+                        real._persist_record(claimed)
+                        running.return_value = token
+                    # A zero-cut abort requires the same fresh, intact old
+                    # PID/executable/producer/history proof, not a seal alone.
+                    hist.return_value = changed_history
+                    with self.assertRaises((OriginalSourceGateRefused, SharedOperationError)):
+                        transition(cancel=True)
+                    hist.return_value = history
+                    self.assertEqual(real.read(), claimed)
+                    running.return_value = replace(token, started="different-process-birth")
+                    with self.assertRaises(OriginalSourceGateRefused):
+                        transition(cancel=True)
+                    running.return_value = token
+                    exe.return_value = (*original_exe[:-1], "b" * 64)
+                    with self.assertRaises(OriginalSourceGateRefused):
+                        transition(cancel=True)
+                    exe.return_value = original_exe
+                    hist.side_effect = [history, changed_history]
+                    with self.assertRaises(SharedOperationError):
+                        transition(cancel=True)
+                    hist.side_effect = None
+                    self.assertEqual(real.read(), claimed)
+                    restored, restored_proof, restored_history = transition(cancel=True)
+                    self.assertEqual(restored, {**full, "phase": "restored"})
+                    self.assertEqual((restored_proof, restored_history), (observed, history))
+                    # A lost reply after the atomic fsync must leave the
+                    # activating obligation; never downgrade to PREPARED.
+                    real._persist_record(written)
+                    persist_real = real._persist_record
+                    def lost_reply(record):
+                        persist_real(record)
+                        raise OSError("simulated lost durable claim reply")
+                    with patch.object(real, "_persist_record", side_effect=lost_reply):
+                        with self.assertRaises(OSError):
+                            transition()
+                    self.assertEqual(real.read(), claimed)
+                    restored, _, _ = transition(cancel=True)
+                    self.assertEqual(real.read(), restored)
+                    # Preserve the older PREPARED-only abort regression too.
+                    real._persist_record(written)
+                    restored = real.recover_prepared(new.generation, lambda: True)
+                    self.assertEqual(restored, {**full,"phase":"restored"})
+                    # A pristine abort must not strand the old schema1 owner
+                    # merely because the uninstalled candidate is schema2.
+                    self.assertTrue(journal.restored_inert_owner(restored))
+                    self.assertEqual(journal.committed_owner(restored),full["previous"])
+                    self.assertEqual(journal.committed_manifest(restored),full["previous_manifest"])
+                    from shutil import copytree
+                    import neutral_schema3_quiescent_preimage as cold
+                    import shared_apply_seal as seal_module
+                    from auto_detect_minute import inspect_inert_release
+                    uid = os.getuid()
+                    active = Path(directory)/"runtime-v2"
+                    copytree(old_fixture.work/"release",active)
+                    original_seal = seal_module.verify_seal
+                    original_promotion = origin.verify_learning_promotion
+                    original_trees = cold._cold_recovery_trees
+                    original_tree = phys._full_prior_tree
+                    def promotion(work,digest):
+                        with patch.object(os,"geteuid",return_value=uid):
+                            return original_promotion(work,digest)
+                    with ExitStack() as abort:
+                        abort.enter_context(patch.object(seal_module,"WORK",WorkRoots()))
+                        abort.enter_context(patch("voice_live_inspect.COMMON_ACTIVE",active))
+                        abort.enter_context(patch.object(cold,"EPOCH_ROOT",Path(directory)/"epochs"))
+                        abort.enter_context(patch.object(seal_module,"verify_seal",
+                            side_effect=lambda work,owner:original_seal(work,owner=uid)))
+                        abort.enter_context(patch.object(origin,"verify_learning_promotion",side_effect=promotion))
+                        abort.enter_context(patch.object(cold,"_cold_recovery_trees",
+                            side_effect=lambda *a,**kw:original_trees(*a,**{**kw,"owner_uid":uid})))
+                        abort.enter_context(patch("auto_detect_minute.inspect_inert_release",
+                            side_effect=lambda release,owner_uid:inspect_inert_release(release,owner_uid=uid)))
+                        roots = abort.enter_context(patch("neutral_root_stage._verify_original_pinned_root",
+                            side_effect=lambda *,detail,**kw:json.dumps({"service":{"enabled":True,
+                                "target_mode":"list" if detail["id"]==old.generation else "auto"}}).encode()))
+                        abort.enter_context(patch.object(phys,"_full_prior_tree",
+                            side_effect=lambda work,active,owner_uid:original_tree(work,active,uid)))
+                        saved = abort.enter_context(patch("neutral_schema3_saved_wan_preimage._native_call",
+                            return_value=(json.dumps({"result":"committed","snapshot":base,"enabled":"1"})+"\n").encode()))
+                        abort.enter_context(patch("neutral_schema3_saved_wan_preimage._native_wan",return_value="lo0"))
+                        abort.enter_context(patch.object(gate,"_read",return_value=b'{"capture":{"wan":"lo0"}}'))
+                        abort.enter_context(patch.object(cold,"_observe_idle_producer",return_value=None))
+                        abort.enter_context(patch.object(cold,"_zero_processes"))
+                        abort.enter_context(patch.object(cold,"_empty_kernel",return_value="empty"))
+                        runtime = abort.enter_context(patch("voice_live_inspect.examine_shared",
+                            return_value={"source":"native-common","state":"ready","config_digest":base}))
+                        def start():
+                            return journal.native_bound_start_preflight(old.generation,"strategies")
+                        self.assertEqual(start(),"running")
+                        runtime.return_value["state"]="stopped"
+                        self.assertEqual(start(),"stopped")
+                        config = saved.return_value
+                        saved.return_value = (json.dumps({"result":"committed","snapshot":wanted,"enabled":"1"})+"\n").encode()
+                        with self.assertRaises(journal.SharedOperationError):
+                            start()
+                        saved.return_value = config
+                        for residue in (Path(directory)/"epochs"/new.generation,
+                                Path(directory)/"epochs"/old.generation,
+                                active.parent/("."+active.name+".stage."+"f"*32),
+                                active.parent/("."+active.name+".stage."+new.generation),
+                                active.parent/("."+active.name+".old."+new.generation),
+                                active.with_name("runtime-v2-backups")/(active.name+"-"+new.generation),
+                                active.with_name("runtime-v2-backups")/(active.name+"-"+new.generation+"-aborted-stage")):
+                            residue.mkdir(parents=True,exist_ok=False)
+                            with self.assertRaises(journal.SharedOperationError):
+                                start()
+                            residue.rmdir()
+                        from shutil import rmtree
+                        rmtree(active)
+                        copytree(new_fixture.work/"release",active)
+                        with self.assertRaises(journal.SharedOperationError):
+                            start()
+                        rmtree(active)
+                        copytree(old_fixture.work/"release",active)
+                        self.assertEqual(start(),"stopped")
+                        roots.side_effect=lambda *,detail,**kw:json.dumps({"service":{"enabled":True,
+                            "target_mode":"list"}}).encode()
+                        with self.assertRaises(journal.SharedOperationError):
+                            start()
+                        self.assertEqual(real.read(),restored)
         self.assertEqual({f.work: (f.work / "bundle-seal.json").read_bytes()
                           for f, _ in builds}, pins)
 

@@ -60,7 +60,7 @@ def _parent(root: Path, uid: int) -> None:
 
 
 def _entry(root: Path, name: str, *, directory: bool, uid: int,
-           gid: int, mode: int) -> None:
+           gid: int, mode: int, fresh_only: bool = False) -> None:
     path = root / name
     try:
         if directory:
@@ -75,6 +75,8 @@ def _entry(root: Path, name: str, *, directory: bool, uid: int,
             finally:
                 os.close(fd)
     except FileExistsError:
+        if fresh_only:
+            raise StorageRefused("fresh_learning_inbox_already_exists") from None
         pass  # Never repair an untrusted existing object by chmod/chown.
     else:
         if directory:
@@ -148,6 +150,110 @@ def _prepare(root: Path, *, uid: int, engine_gid: int,
     if lock.exists() or lock.is_symlink():
         _secure(lock, directory=False, uid=uid, gid=uid,
                 mode=0o600, links=1)
+    _sync(root)
+
+
+def _pristine_base_pin(root: Path, *, uid: int, engine_gid: int) -> tuple:
+    """Qualify only reversible absent/empty base, before any inode creation."""
+    _parent(root, uid)
+    parent = root.parent.lstat()
+    parent_pin = (parent.st_dev, parent.st_ino, parent.st_mode, parent.st_uid, parent.st_gid)
+    try:
+        info = root.lstat()
+    except FileNotFoundError:
+        return parent_pin, ("absent",)
+    _secure(root, directory=True, uid=uid, gid=engine_gid, mode=ROOT_MODE)
+    if list(root.iterdir()):
+        raise StorageRefused("pristine_learning_base_not_empty")
+    def pin(st):
+        return (st.st_dev, st.st_ino, st.st_mode, st.st_uid, st.st_gid,
+                st.st_nlink, st.st_mtime_ns, st.st_ctime_ns)
+    layout = ("empty", pin(info))
+    if pin(root.lstat()) != layout[1]:
+        raise StorageRefused("pristine_learning_base_changed")
+    return parent_pin, layout
+
+
+def _prepare_pristine_learning_base(root: Path, *, uid: int, engine_gid: int,
+                                    expected: tuple) -> None:
+    """Private fresh base writer; caller owns a durable claim before FD4.
+
+    Never accept a partially provisioned base or replace an existing empty
+    directory. The sole original DurableInbox opens worker.lock afterwards.
+    A partial failure remains the caller's WAL obligation, not a retry.
+    """
+    if _pristine_base_pin(root, uid=uid, engine_gid=engine_gid) != expected:
+        raise StorageRefused("pristine_learning_base_preimage_changed")
+    if expected[1][0] == "absent":
+        root.mkdir(mode=0o700)  # EEXIST is not permission to reuse a new root.
+        os.chown(root, uid, engine_gid, follow_symlinks=False)
+        root.chmod(ROOT_MODE)
+        _sync(root.parent)
+    info = _secure(root, directory=True, uid=uid, gid=engine_gid, mode=ROOT_MODE)
+    root_id = (info.st_dev, info.st_ino)
+    if expected[1][0] == "empty" and root_id != expected[1][1][:2]:
+        raise StorageRefused("pristine_learning_base_root_changed")
+    def same_root():
+        p = root.parent.lstat()
+        st = _secure(root, directory=True, uid=uid, gid=engine_gid, mode=ROOT_MODE)
+        if ((p.st_dev, p.st_ino, p.st_mode, p.st_uid, p.st_gid) != expected[0] or
+                (st.st_dev, st.st_ino) != root_id):
+            raise StorageRefused("pristine_learning_base_root_changed")
+    for name in ("pending", "inbox.txt", "debug.log"):
+        same_root()
+        _entry(root, name, directory=name == "pending", uid=uid,
+               gid=uid if name == "pending" else engine_gid,
+               mode=PENDING_MODE if name == "pending" else FILE_MODE, fresh_only=True)
+    same_root()
+    if set(os.listdir(root)) != {"pending", "inbox.txt", "debug.log"}:
+        raise StorageRefused("pristine_learning_base_foreign_entry")
+    _sync(root)
+
+
+def prepare_inherited_learning_inboxes(queue, names: tuple[str, ...]) -> None:
+    """Expand ONLY the existing idle producer under its already held P2a.
+
+    Never recreate a base inode, lock, pending or root. A partial failure
+    remains the caller's durable D16 obligation, not a repeatable prepare.
+    """
+    from auto_detect_queue import DurableInbox
+    names = _learning_names(names)
+    if (not isinstance(queue, DurableInbox) or not queue._held or
+            queue.writer_gid is None or not names):
+        raise StorageRefused("inherited_learning_idle_scope_required")
+    queue._verify()
+    root = queue.root
+    base = {"pending", "worker.lock", "inbox.txt", "debug.log"}
+    if queue.segments() or set(os.listdir(root)) != base:
+        raise StorageRefused("inherited_learning_idle_layout_changed")
+    def pin(name):
+        st = (root / name).lstat()
+        return (st.st_dev, st.st_ino, st.st_mode, st.st_uid, st.st_gid,
+                st.st_nlink, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+    _secure(root / "pending", directory=True, uid=queue.uid, gid=queue.uid, mode=PENDING_MODE)
+    lock = _secure(root / "worker.lock", directory=False, uid=queue.uid,
+                   gid=queue.uid, mode=0o600, links=1)
+    held = os.fstat(queue.locked_fd)
+    if (lock.st_dev, lock.st_ino) != (held.st_dev, held.st_ino):
+        raise StorageRefused("inherited_learning_idle_lock_changed")
+    for name in ("inbox.txt", "debug.log"):
+        _secure(root / name, directory=False, uid=queue.uid, gid=queue.writer_gid,
+                mode=FILE_MODE, links=1)
+    def root_pin():
+        st = _secure(root, directory=True, uid=queue.uid, gid=queue.writer_gid, mode=ROOT_MODE)
+        return (st.st_dev, st.st_ino, st.st_mode, st.st_uid, st.st_gid, st.st_nlink)
+    original_root = root_pin()
+    prior = tuple(pin(name) for name in sorted(base))
+    if any((root / name).lstat().st_size for name in ("inbox.txt", "debug.log")):
+        raise StorageRefused("inherited_learning_idle_data_changed")
+    for name in names:
+        if root_pin() != original_root:
+            raise StorageRefused("inherited_learning_idle_root_changed")
+        _entry(root, name, directory=False, uid=queue.uid,
+               gid=queue.writer_gid, mode=FILE_MODE, fresh_only=True)
+    if (root_pin() != original_root or set(os.listdir(root)) != base | set(names) or queue.segments() or
+            tuple(pin(name) for name in sorted(base)) != prior):
+        raise StorageRefused("inherited_learning_idle_postimage_changed")
     _sync(root)
 
 

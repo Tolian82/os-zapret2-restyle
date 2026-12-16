@@ -46,6 +46,21 @@ class DurableInboxTests(unittest.TestCase):
                     self.fail("second queue lock accepted")
         self.assertEqual(self.queue.lock.stat().st_ino, pin.st_ino)
 
+    def test_fresh_only_queue_lock_never_adopts_an_existing_inode(self):
+        with self.queue.exclusive(fresh_only=True):
+            pin = self.queue.lock.lstat()
+            self.assertEqual(os.fstat(self.queue.locked_fd).st_ino,pin.st_ino)
+        with self.assertRaisesRegex(queue.QueueSafetyError,"fresh_original_queue_lock_exists"):
+            with self.queue.exclusive(fresh_only=True):
+                self.fail("existing inode reused by fresh-only path")
+        self.assertEqual(self.queue.lock.lstat().st_ino,pin.st_ino)
+        self.assertEqual(self.queue.inbox.read_bytes(),b"one.example.com\n")
+        with self.assertRaises(queue.QueueSafetyError):
+            with self.queue.exclusive(existing_only=True,fresh_only=True):
+                self.fail("conflicting lock flags admitted")
+        with self.queue.exclusive(existing_only=True):
+            self.assertEqual(os.fstat(self.queue.locked_fd).st_ino,pin.st_ino)
+
     def test_original_native_rotation_retains_open_fd_and_new_append(self):
         import hashlib
         generation = "a" * 32

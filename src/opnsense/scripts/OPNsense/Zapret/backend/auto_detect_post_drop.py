@@ -144,7 +144,7 @@ PROVENANCE_FIELDS = ("release_seal_sha256", "original_args_sha256",
 
 
 def match_zero_cut(record, sources, producer, seed_raw, provenance, *,
-                   historical=False, linked_start=False):
+                   historical=False, linked_start=False, running_learning=False):
     """Exact first-owner or in-flight failed linked Start pretraffic proof.
 
     `producer` MUST be obtained via the existing auto_detect_post_drop._capture
@@ -157,6 +157,7 @@ def match_zero_cut(record, sources, producer, seed_raw, provenance, *,
                          'first_learning_zero_cut_not_exact')
 
     if (type(historical) is not bool or type(linked_start) is not bool or
+            type(running_learning) is not bool or (running_learning and (historical or linked_start)) or
             type(record) is not dict or type(seed_raw) is not bytes or
             record.get('manifest', {}).get('schema') != 2):
         refuse()
@@ -165,7 +166,16 @@ def match_zero_cut(record, sources, producer, seed_raw, provenance, *,
     cold = linked_start and record.get("phase") == AUTO_REMOVE_COLD_ACTIVATING
     linked = linked_start and "linked_learning" in record
     changed = linked and not _running_auto_recovery_attempt(record)
-    if linked:
+    if running_learning:
+        _validate_record(record)
+        d16 = record.get("running_predecessor", {}).get("d16", {})
+        if (record.get("phase") != "activating" or
+                record.get("running_predecessor", {}).get("schema") != 2 or
+                d16.get("state") not in ("claimed", "seeded", "launching", "launched", "stopping",
+                                         "drained", "cleaning") or
+                (d16["state"] != "claimed" and hashlib.sha256(seed_raw).hexdigest() != d16["seed_sha256"])):
+            refuse()
+    elif linked:
         from shared_apply_operation import _validate_linked_learning
         _validate_linked_learning(record)
         if (historical or record["phase"] not in ("activating", "activated") or
@@ -601,6 +611,160 @@ def native_prepare_learning_producer(release: Path, *, queue_fd: int | None = No
         raise PostDropRefused("bound_learning_prepare_postimage_changed")
 
 
+@dataclass(frozen=True)
+class RunningLearningD16Observation:
+    producer: OriginalProducer
+    layout: tuple
+    history: tuple
+    file_pins: tuple
+    seed_raw: bytes | None = None
+    seed_identity: tuple | None = None
+
+
+def _d16_directory_pin(path: Path) -> tuple:
+    st = path.lstat()
+    return (st.st_dev, st.st_ino, st.st_mode, st.st_uid, st.st_gid,
+            st.st_nlink, st.st_mtime_ns, st.st_ctime_ns)
+
+
+def _d16_file_pin(st) -> tuple:
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns,
+            st.st_mode, st.st_nlink, st.st_uid, st.st_gid)
+
+
+def _d16_file_pins_digest(pins: tuple) -> str:
+    import json
+    return hashlib.sha256(json.dumps(pins, separators=(",", ":"),
+        ensure_ascii=True, allow_nan=False).encode("ascii")).hexdigest()
+
+
+def _d16_drop_digest(pins: tuple) -> str:
+    # fchown on the original open files changes ctime. Only the joined
+    # post-drop observation may bridge that interval. Keep mtime, length,
+    # links, identity, final ownership and permissions, then pin ctime again.
+    return _d16_file_pins_digest(tuple(row[:4] + row[5:] for row in pins))
+
+
+def observe_running_learning_d16_producer_locked(record: dict, *, queue_fd: int,
+                                                   stage: str) -> RunningLearningD16Observation:
+    """Private D16 producer/epoch half of the joined D15 physical observer.
+
+    Never creates a file, acquires a second lock, authorizes traffic or
+    projects a marked record to an ordinary schema1/schema2 owner.
+    """
+    import json
+    from auto_detect_epoch_receipts import _directory, _read
+    from auto_detect_learning_gc import (observe_completed_learning_history,
+        verify_preserved_learning_history)
+    from auto_detect_learning_retirement import _image
+    from neutral_schema3_previous_physical import _learning_producer_layout
+    from neutral_schema3_quiescent_preimage import PRODUCER_ROOT, EPOCH_ROOT
+    from shared_apply_operation import SharedApplyOperation, _validate_record
+    from shared_apply_seal import WORK
+    from voice_ipfw_adapter import require_lifecycle_lock
+
+    if (not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
+            type(queue_fd) is not int or queue_fd != 3 or type(record) is not dict or
+            record.get("phase") != "activating" or
+            record.get("running_predecessor", {}).get("schema") != 2):
+        raise PostDropRefused("running_learning_d16_producer_scope")
+    require_lifecycle_lock()
+    _validate_record(record)
+    marker = record["running_predecessor"]
+    d16 = marker.get("d16", {})
+    allowed = {"pretraffic": ("claimed",),
+               "seeded": ("claimed", "seeded", "launching", "stopping", "drained", "cleaning"),
+               "live": ("launching", "launched", "stopping"), "cleaned": ("cleaning", "cleaned")}
+    if stage not in allowed or d16.get("state") not in allowed[stage]:
+        raise PostDropRefused("running_learning_d16_stage_scope")
+    store = SharedApplyOperation(owner=0)
+    if store.read() != record:
+        raise PostDropRefused("running_learning_d16_owner_changed")
+    op, prior = record["detail"]["id"], record["previous"]["id"]
+    work, candidate, sources = _learning_release_sources(WORK / op / "release")
+    if work != WORK / op or candidate != record["detail"]["candidate"]:
+        raise PostDropRefused("running_learning_d16_source_changed")
+    _, names = _qualified_learning_sources(sources, ROOT)
+    if stage == "cleaned":
+        names = ()
+    queue, receipts = _original_epoch_queue(names)
+    if queue.root != PRODUCER_ROOT or receipts.root != EPOCH_ROOT or queue.uid != 0:
+        raise PostDropRefused("running_learning_d16_original_queue_scope")
+    engine = pwd.getpwnam(ENGINE_USER)
+    expected_base = marker.get("bootstrap", {}).get("producer", marker["producer"])
+    expected_layout = expected_base["layout"]
+    expected_history = marker["history"]
+    history = (expected_history[0], None if expected_history[1] is None else
+               tuple(expected_history[1]), *expected_history[2:])
+    def serialize(value):
+        return json.loads(json.dumps(value))
+    def observe():
+        layout = _learning_producer_layout(ROOT, queue_fd)
+        if (layout[0] != "idle" or list(layout[1][:6]) != expected_layout[1][:6] or
+                serialize(layout[2:]) != expected_layout[2:]):
+            raise PostDropRefused("running_learning_d16_idle_namespace_changed")
+        paths = tuple(ROOT / name for name in ("inbox.txt", "debug.log", *names))
+        file_pins = tuple(_d16_file_pin(path.lstat()) for path in paths)
+        producer = _capture(ROOT, root_uid=0, root_gid=0, engine_uid=engine.pw_uid,
+                            engine_gid=engine.pw_gid, learning_names=names, queue_fd=queue_fd)
+        if (tuple((p[0], p[1], p[6]) for p in file_pins) != producer.identities or any(p[2] for p in file_pins)):
+            raise PostDropRefused("running_learning_d16_file_pin_changed")
+        if stage == "live" and d16["state"] == "launching":
+            if _d16_drop_digest(file_pins) != d16["drop_sha256"]:
+                raise PostDropRefused("running_learning_d16_postdrop_file_changed")
+        elif d16["state"] != "claimed" and (
+                _d16_file_pins_digest(file_pins[:2]) != d16["base_sha256"] or
+                (stage != "cleaned" and _d16_file_pins_digest(file_pins) != d16["producer_sha256"])):
+            raise PostDropRefused("running_learning_d16_durable_file_pin_changed")
+        with queue.inherited_exclusive(queue_fd):
+            base = tuple(tuple(_image(ROOT / name, receipts, queue)[0])
+                         for name in ("inbox.txt", "debug.log"))
+            if serialize(base) != expected_base["rows"]:
+                raise PostDropRefused("running_learning_d16_base_changed")
+            seed_raw, seed_identity = None, None
+            if stage in ("seeded", "live"):
+                folder = EPOCH_ROOT / op
+                _directory(folder, 0)
+                seed = folder / "pretraffic.json"
+                seed_identity = (_d16_directory_pin(folder), _d16_file_pin(seed.lstat()))
+                seed_raw = _read(seed, 0)
+                match_zero_cut(record, sources, producer, seed_raw,
+                    _zero_cut_provenance(work, sources, producer), running_learning=True)
+                if d16["state"] != "claimed" and (hashlib.sha256(seed_raw).hexdigest() !=
+                        d16["seed_sha256"] or serialize(seed_identity) != d16["seed_identity"]):
+                    raise PostDropRefused("running_learning_d16_seed_pin_changed")
+                observed_history = verify_preserved_learning_history(receipts, queue,
+                    candidate=op, prior=prior, expected=history, seed_raw=seed_raw)
+                if (_d16_directory_pin(folder), _d16_file_pin(seed.lstat())) != seed_identity:
+                    raise PostDropRefused("running_learning_d16_seed_changed")
+                if d16["state"] != "claimed" and (
+                        _d16_file_pins_digest(layout) != d16["seed_layout_sha256"] or
+                        _d16_file_pins_digest(observed_history) != d16["seed_history_sha256"]):
+                    raise PostDropRefused("running_learning_d16_seed_namespace_changed")
+            elif stage == "pretraffic":
+                observed_history = verify_preserved_learning_history(receipts, queue,
+                    candidate=op, prior=prior, expected=history)
+            else:
+                observed_history = observe_completed_learning_history(receipts, queue,
+                    exclude=(op, prior))
+                if (observed_history[0] != history[0] or observed_history[2:] != history[2:] or
+                        (observed_history[1] is not None if history[1] is None else
+                         observed_history[1] is None or observed_history[1][:6] != history[1][:6])):
+                    raise PostDropRefused("running_learning_d16_cleaned_history_changed")
+                if d16["state"] == "cleaned" and (serialize(layout) != d16["producer_layout"] or
+                        serialize(observed_history) != d16["history"]):
+                    raise PostDropRefused("running_learning_d16_cleaned_pin_changed")
+        if (_learning_producer_layout(ROOT, queue_fd) != layout or store.read() != record or
+                tuple(_d16_file_pin(path.lstat()) for path in paths) != file_pins or
+                _learning_release_sources(WORK / op / "release") != (work, candidate, sources)):
+            raise PostDropRefused("running_learning_d16_observation_changed")
+        return RunningLearningD16Observation(producer, layout, observed_history, file_pins, seed_raw, seed_identity)
+    first = observe()
+    if observe() != first:
+        raise PostDropRefused("running_learning_d16_observation_changed")
+    return first
+
+
 def _auto_remove_recovery_pretraffic_history(record: dict, workspace: Path, queue_fd: int,
                                              learning_names: tuple[str, ...], *, preparing: bool) -> str:
     """Read-only post-install continuation of the original locked preimage.
@@ -1006,6 +1170,124 @@ def native_finish_first_bound_learning_epoch_locked(record: dict, *, config_fd: 
         return data
 
 
+def _discard_exact_learning_zero_cut_files(*, producer_root, epoch_root, folder, seed,
+        op, paths, pins, raw, seed_pin, producer_pin, epoch_pin, folder_pin,
+        owner, file_pin, dir_pin, uid):
+    """Existing descriptor-relative exact zero-cut eraser; callers attest all writers."""
+    from auto_detect_epoch_receipts import _read
+    # All content and writer proof precede the first mutation. Operate on
+    # fixed child names through verified directory descriptors; never
+    # follow links or unlink base, lock, old archive or unknown entries.
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    from contextlib import ExitStack
+    with ExitStack() as stack:
+        def opened(path, expected):
+            fd = os.open(path, flags)
+            stack.callback(os.close, fd)
+            if dir_pin(os.fstat(fd)) != expected or dir_pin(path.lstat()) != expected:
+                raise PostDropRefused("linked_zero_cleanup_directory_changed")
+            return fd
+        producer_fd = opened(producer_root, producer_pin)
+        epoch_fd = opened(epoch_root, epoch_pin)
+        folder_fd = opened(folder, folder_pin)
+        for path, pin in zip(paths[2:], pins[2:]):
+            owner()
+            if file_pin(os.stat(path.name, dir_fd=producer_fd, follow_symlinks=False)) != pin:
+                raise PostDropRefused("linked_zero_cleanup_inode_changed")
+            os.unlink(path.name, dir_fd=producer_fd)
+        os.fsync(producer_fd)
+        owner()
+        if (file_pin(os.stat(seed.name, dir_fd=folder_fd, follow_symlinks=False)) != seed_pin or
+                _read(seed, uid) != raw or set(os.listdir(folder_fd)) != {seed.name}):
+            raise PostDropRefused("linked_zero_cleanup_seed_changed")
+        os.unlink(seed.name, dir_fd=folder_fd)
+        os.fsync(folder_fd)
+        if (os.listdir(folder_fd) or dir_pin(os.stat(op, dir_fd=epoch_fd,
+                follow_symlinks=False)) != folder_pin):
+            raise PostDropRefused("linked_zero_cleanup_epoch_changed")
+        os.rmdir(op, dir_fd=epoch_fd)
+        os.fsync(epoch_fd)
+
+
+def native_discard_running_learning_d16_zero_cut_locked(record: dict, *, witness: str,
+                                                        config_fd: int, queue_fd: int):
+    """Discard only an exact zero-byte seed with all original producers drained.
+
+    All-PID census and the same original physical guard precede deletion.
+    A lost or partial cleanup remains the original ACTIVATING obligation.
+    """
+    from auto_detect_original_lock_handoff import CONFIG_PATH, assert_inherited_config_fd
+    from auto_detect_fd import FDState, _probe_attested_original_inode
+    from neutral_schema3_previous_physical import attest_running_learning_install_locked
+    from neutral_schema3_quiescent_preimage import EPOCH_ROOT, _zero_processes, DAEMON_PID
+    from shared_apply_operation import SharedApplyOperation, _validate_record
+    from voice_ipfw_adapter import require_lifecycle_lock
+    from voice_live_inspect import CHILD_PID, MONITOR_PID
+
+    _validate_record(record)
+    if (record.get("running_predecessor", {}).get("d16", {}).get("state") != "cleaning" or
+            type(config_fd) is not int or config_fd != 4 or type(queue_fd) is not int or queue_fd != 3):
+        raise PostDropRefused("running_learning_d16_cleanup_scope")
+    store = SharedApplyOperation(owner=0)
+    def owner():
+        require_lifecycle_lock()
+        assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
+        if store.read() != record:
+            raise PostDropRefused("running_learning_d16_cleanup_owner_changed")
+        _zero_processes((CHILD_PID, MONITOR_PID, DAEMON_PID))
+        return True
+    def observe():
+        owner()
+        return attest_running_learning_install_locked(record, config_fd=config_fd,
+            witness=witness, queue_fd=queue_fd, stage="d16-seeded")
+    first = observe()
+    captured = first[1]
+    producer = captured.producer
+    op = record["detail"]["id"]
+    folder = EPOCH_ROOT / op
+    seed = folder / "pretraffic.json"
+    paths = tuple(ROOT / name for name in ("inbox.txt", "debug.log", *producer.learning_names))
+    pins = tuple(_d16_file_pin(path.lstat()) for path in paths)
+    if (pins != captured.file_pins or tuple((p[0], p[1], p[6]) for p in pins) != producer.identities or any(p[2] for p in pins)):
+        raise PostDropRefused("running_learning_d16_cleanup_inode_changed")
+    def still_seeded():
+        return observe() == first
+    for path, pin in zip(paths, pins):
+        if _probe_attested_original_inode(path, pin[0], pin[1], writer_gid=producer.engine_gid,
+                attest_owner=owner) is not FDState.DRAINED:
+            raise PostDropRefused("running_learning_d16_cleanup_fd_not_drained")
+    if not still_seeded() or tuple(_d16_file_pin(path.lstat()) for path in paths) != pins:
+        raise PostDropRefused("running_learning_d16_cleanup_observation_changed")
+    def dir_pin(st):
+        return (st.st_dev, st.st_ino, st.st_mode, st.st_uid, st.st_gid)
+    queue, _ = _original_epoch_queue(producer.learning_names)
+    with queue.inherited_exclusive(queue_fd):
+        _discard_exact_learning_zero_cut_files(producer_root=ROOT, epoch_root=EPOCH_ROOT,
+            folder=folder, seed=seed, op=op, paths=paths, pins=pins, raw=captured.seed_raw,
+            seed_pin=captured.seed_identity[1], producer_pin=captured.layout[1][:5],
+            epoch_pin=captured.history[1][:5], folder_pin=captured.seed_identity[0][:5],
+            owner=owner, file_pin=_d16_file_pin, dir_pin=dir_pin, uid=0)
+        # If and only if D16 created the previously absent history root,
+        # restore its absence. Existing empty/completed roots stay intact.
+        if record["running_predecessor"]["history"][0] == "absent":
+            owner()
+            if (_d16_directory_pin(EPOCH_ROOT)[:5] != captured.history[1][:5] or
+                    list(EPOCH_ROOT.iterdir())):
+                raise PostDropRefused("running_learning_d16_cleanup_history_root_changed")
+            parent_fd = os.open(EPOCH_ROOT.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                if dir_pin(os.stat(EPOCH_ROOT.name, dir_fd=parent_fd,
+                        follow_symlinks=False)) != captured.history[1][:5]:
+                    raise PostDropRefused("running_learning_d16_cleanup_history_root_changed")
+                os.rmdir(EPOCH_ROOT.name, dir_fd=parent_fd)
+                os.fsync(parent_fd)
+            finally:
+                os.close(parent_fd)
+    owner()
+    return attest_running_learning_install_locked(record, config_fd=config_fd,
+        witness=witness, queue_fd=queue_fd, stage="d16-cleaned")
+
+
 def native_discard_linked_zero_cut_locked(record: dict, preimage, *,
                                           config_fd: int, queue_fd: int) -> None:
     """Discard only the exact empty failed successor cohort after joined rollback.
@@ -1311,38 +1593,10 @@ def native_discard_linked_zero_cut_locked(record: dict, preimage, *,
                 raise PostDropRefused("linked_zero_cleanup_fd_not_drained")
         if observe() != before:
             raise PostDropRefused("linked_zero_cleanup_observation_changed")
-        # All content and writer proof precede the first mutation. Operate on
-        # fixed child names through verified directory descriptors; never
-        # follow links or unlink base, lock, old archive or unknown entries.
-        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-        from contextlib import ExitStack
-        with ExitStack() as stack:
-            def opened(path, expected):
-                fd = os.open(path, flags)
-                stack.callback(os.close, fd)
-                if dir_pin(os.fstat(fd)) != expected or dir_pin(path.lstat()) != expected:
-                    raise PostDropRefused("linked_zero_cleanup_directory_changed")
-                return fd
-            producer_fd = opened(ROOT, producer_pin)
-            epoch_fd = opened(EPOCH_ROOT, epoch_pin)
-            folder_fd = opened(folder, folder_pin)
-            for path, pin in zip(paths[2:], pins[2:]):
-                owner()
-                if file_pin(os.stat(path.name, dir_fd=producer_fd, follow_symlinks=False)) != pin:
-                    raise PostDropRefused("linked_zero_cleanup_inode_changed")
-                os.unlink(path.name, dir_fd=producer_fd)
-            os.fsync(producer_fd)
-            owner()
-            if (file_pin(os.stat(seed.name, dir_fd=folder_fd, follow_symlinks=False)) != seed_pin or
-                    _read(seed, 0) != raw or set(os.listdir(folder_fd)) != {seed.name}):
-                raise PostDropRefused("linked_zero_cleanup_seed_changed")
-            os.unlink(seed.name, dir_fd=folder_fd)
-            os.fsync(folder_fd)
-            if (os.listdir(folder_fd) or dir_pin(os.stat(op, dir_fd=epoch_fd,
-                    follow_symlinks=False)) != folder_pin):
-                raise PostDropRefused("linked_zero_cleanup_epoch_changed")
-            os.rmdir(op, dir_fd=epoch_fd)
-            os.fsync(epoch_fd)
+        _discard_exact_learning_zero_cut_files(producer_root=ROOT, epoch_root=EPOCH_ROOT,
+            folder=folder, seed=seed, op=op, paths=paths, pins=pins, raw=raw, seed_pin=seed_pin,
+            producer_pin=producer_pin, epoch_pin=epoch_pin, folder_pin=folder_pin,
+            owner=owner, file_pin=file_pin, dir_pin=dir_pin, uid=0)
         scope()
         _verify_retired_history(record, queue, receipts, retired)
         if tuple(tuple(_image(p, receipts, queue)[0]) for p in paths[:2]) != idle:

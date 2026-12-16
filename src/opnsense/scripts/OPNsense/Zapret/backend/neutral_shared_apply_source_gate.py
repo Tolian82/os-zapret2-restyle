@@ -9,6 +9,8 @@ FD9 owner must re-attest its seal, P1 and previous runtime at physical commit.
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+from contextlib import contextmanager
+import errno
 import hashlib
 import json
 import os
@@ -563,11 +565,16 @@ def native_original_fd9(operation: str, raw_pipe: bytes,
         # Parity read only; binding must independently recompute exact bytes.
         _check_original_source_root(work, 0, root_sha)
     if bound_record is not None:
-        from shared_apply_operation import SharedApplyOperation
+        from shared_apply_operation import SharedApplyOperation, _validate_running_learning_checkpoint
         from neutral_root_stage import verify_original_operation_pins
         store = SharedApplyOperation(owner=0)
+        claimed = (type(bound_record) is dict and bound_record.get("phase") == "activating" and
+                   bound_record.get("running_predecessor", {}).get("schema") == 2)
+        if claimed:
+            _validate_running_learning_checkpoint(bound_record)
         if (not sealed or type(bound_record) is not dict or
-                store.read() != bound_record or bound_record.get("phase") not in ("prepared",*AUTO_REMOVE_S10_PREPARED_PHASES) or
+                store.read() != bound_record or (not claimed and
+                    bound_record.get("phase") not in ("prepared",*AUTO_REMOVE_S10_PREPARED_PHASES)) or
                 "found" in bound_record or "manifest" not in bound_record or
                 bound_record["detail"]["id"] != operation):
             raise OriginalSourceGateRefused("ORIGINAL_BOUND_SOURCE_OWNER_REQUIRED")
@@ -2572,7 +2579,7 @@ def native_recheck_running_prepared_fd9(
         operation: str, raw_pipe: bytes, *, source: SourceGateReceipt,
         semantic: OriginalSemanticReceipt, config_fd: int, config_digest: str,
         queue_fd: int | None = None, learning_cutover: bool = False,
-        idle_pin: str | None = None):
+        idle_pin: str | None = None, learning_checkpoint: dict | None = None):
     """Join the ordinary PREPARED proposal to the original locked native owner.
 
     The original coordinator must obtain source/semantic before Config lock,
@@ -2611,7 +2618,9 @@ def native_recheck_running_prepared_fd9(
         assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
         store = SharedApplyOperation(DEFAULT_ROOT, owner=0)
         before = store.read()
-        if (type(before) is not dict or before.get("phase") != "prepared" or
+        claimed = (learning_cutover is True and type(learning_checkpoint) is dict and
+                   before == learning_checkpoint and before.get("phase") == "activating")
+        if (type(before) is not dict or (not claimed and before.get("phase") != "prepared") or
                 "found" in before or type(before.get("manifest")) is not dict or
                 type(before.get("previous_manifest")) is not dict or
                 type(before.get("previous")) is not dict):
@@ -2627,11 +2636,18 @@ def native_recheck_running_prepared_fd9(
             raise OriginalSourceGateRefused("S10_LOCKED_RUNNING_IDENTITY_CHANGED")
         if type(learning_cutover) is not bool or (idle_pin is not None and not learning_cutover):
             raise OriginalSourceGateRefused("S14_LOCKED_LEARNING_CUTOVER_SCOPE_REQUIRED")
+        if learning_checkpoint is not None:
+            from shared_apply_operation import _validate_running_learning_checkpoint
+            if (not learning_cutover or type(learning_checkpoint) is not dict or
+                    learning_checkpoint != before or "running_predecessor" not in before):
+                raise OriginalSourceGateRefused("S14_LOCKED_LEARNING_CHECKPOINT_SCOPE_REQUIRED")
+            _validate_running_learning_checkpoint(before)
         if learning_cutover and (
                 pin.get("schema") != 2 or old_pin.get("schema") != 1 or
                 detail.get("page") != "strategies" or prior.get("page") != "strategies" or
                 detail.get("changed_fields") != ["hostlist.mode"] or
-                detail["base"] == detail["candidate"] or "running_predecessor" in before or
+                detail["base"] == detail["candidate"] or
+                ("running_predecessor" in before) != (learning_checkpoint is not None) or
                 source.mode != "auto" or source.requested_enabled is not True or
                 source.native_candidate_sha256 != detail["candidate"] or
                 type(source.effective) is not EffectiveSnapshot or source.effective.external_ref_count or
@@ -2660,6 +2676,14 @@ def native_recheck_running_prepared_fd9(
         def observe_cutover_idle():
             if not learning_cutover:
                 return None
+            if claimed:
+                from shared_apply_operation import _running_idle_producer_digest
+                receipt = _attest_running_cutover_producer_locked(before, config_fd=config_fd,
+                    queue_fd=queue_fd, detached_learning=True)
+                if (type(receipt) is not DetachedLearningProducerPreimage or
+                        (None if receipt.rows is None else _running_idle_producer_digest(receipt.rows)) != idle_pin):
+                    raise OriginalSourceGateRefused("S14_RUNNING_LEARNING_CLAIM_IDLE_CHANGED")
+                return receipt
             marker = {} if idle_pin is None else {"idle_producer_sha256": idle_pin}
             # This projection is never written to the journal. Both existing
             # base inodes must match the caller's original pre-Config P2a
@@ -2719,7 +2743,8 @@ def native_recheck_running_prepared_fd9(
             physical = attest_bound_running_predecessor_under_fd9(
                 before, preimage=semantic.previous_physical,
                 config_fd=config_fd, config_digest=config_digest,
-                **({"queue_fd": queue_fd} if learning_locked else {}))
+                **({"queue_fd": queue_fd} if learning_locked else {}),
+                **({"learning_cutover": True} if learning_cutover else {}))
             if (type(physical) is not LockedRunningPredecessor or
                     physical.generation != operation or physical.previous_generation != prior["id"] or
                     physical.previous_root_sha256 != old_pin["root_sha256"] or
@@ -2777,19 +2802,50 @@ def native_checkpoint_running_learning_prepared_fd9(
         operation: str, raw_pipe: bytes, *, source: SourceGateReceipt,
         semantic: OriginalSemanticReceipt, config_fd: int, config_digest: str,
         queue_fd: int | None = None, idle_pin: str | None = None) -> tuple:
-    """Private original pre-cut checkpoint, not a launch or Config permit.
+    """Persist the original pre-cut checkpoint once; never a launch permit."""
+    return _native_running_learning_prepared_fd9(operation, raw_pipe, source=source,
+        semantic=semantic, config_fd=config_fd, config_digest=config_digest,
+        queue_fd=queue_fd, idle_pin=idle_pin, reattest=False)
 
-    This is still PREPARED and can only be closed by pristine abort.
-    Qualify the completed history under the existing P2a, never reclaim it.
-    The public physical selector remains fenced until post-cut recovery.
+
+def native_reattest_running_learning_prepared_fd9(
+        operation: str, raw_pipe: bytes, *, source: SourceGateReceipt,
+        semantic: OriginalSemanticReceipt, config_fd: int, config_digest: str,
+        queue_fd: int | None = None, idle_pin: str | None = None) -> tuple:
+    """Compare a fresh joined observation to the exact durable pre-cut pin.
+
+    No WAL write, physical transition, epoch creation or Config authority.
+    The caller must still hold the original FD9/P2a/FD4, not replay a receipt.
     """
-    from auto_detect_epoch_receipts import EpochReceipts
-    from auto_detect_learning_gc import observe_completed_learning_history
-    from auto_detect_post_drop import _original_epoch_queue
+    return _native_running_learning_prepared_fd9(operation, raw_pipe, source=source,
+        semantic=semantic, config_fd=config_fd, config_digest=config_digest,
+        queue_fd=queue_fd, idle_pin=idle_pin, reattest=True)
+
+
+def native_transition_running_learning_cutover_fd9(
+        operation: str, raw_pipe: bytes, *, source: SourceGateReceipt,
+        semantic: OriginalSemanticReceipt, config_fd: int, config_digest: str,
+        queue_fd: int | None = None, idle_pin: str | None = None,
+        cancel: bool = False) -> tuple:
+    """Private first-cut claim/zero-cut cancellation, never public dispatch."""
+    if type(cancel) is not bool:
+        raise OriginalSourceGateRefused("S14_RUNNING_LEARNING_CUT_CLAIM_SCOPE")
+    return _native_running_learning_prepared_fd9(operation, raw_pipe, source=source,
+        semantic=semantic, config_fd=config_fd, config_digest=config_digest,
+        queue_fd=queue_fd, idle_pin=idle_pin, reattest=True, transition=True, cancel=cancel)
+
+
+def _native_running_learning_prepared_fd9(
+        operation: str, raw_pipe: bytes, *, source: SourceGateReceipt,
+        semantic: OriginalSemanticReceipt, config_fd: int, config_digest: str,
+        queue_fd: int | None, idle_pin: str | None, reattest: bool,
+        transition: bool = False, cancel: bool = False) -> tuple:
+    """Shared pre-cut observation and original WAL transition, no actuator."""
     from auto_detect_original_lock_handoff import CONFIG_PATH, assert_inherited_config_fd
-    from neutral_schema3_quiescent_preimage import PRODUCER_ROOT, EPOCH_ROOT
-    from neutral_schema3_previous_physical import LockedRunningLearningPreimage
-    from shared_apply_operation import SharedApplyOperation, _running_learning_prepared_pin
+    from neutral_schema3_previous_physical import (LockedRunningLearningPreimage,
+        PreviousPhysicalRefused, observe_running_learning_history_locked)
+    from shared_apply_operation import (SharedApplyOperation, SharedOperationError,
+        _running_learning_prepared_pin, _validate_running_learning_checkpoint)
     from voice_ipfw_adapter import require_lifecycle_lock
 
     if (not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
@@ -2801,24 +2857,14 @@ def native_checkpoint_running_learning_prepared_fd9(
     assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
     store = SharedApplyOperation(owner=0)
     before = store.read()
-    if (type(before) is not dict or before.get("phase") != "prepared" or
+    if (type(before) is not dict or before.get("phase") != ("activating" if cancel else "prepared") or
             before.get("detail", {}).get("id") != operation or
             before.get("manifest", {}).get("schema") != 2 or
             before.get("previous_manifest", {}).get("schema") != 1 or
-            "running_predecessor" in before):
+            ("running_predecessor" in before) != reattest):
         raise OriginalSourceGateRefused("S14_RUNNING_LEARNING_CHECKPOINT_OWNER_REQUIRED")
-    exclude = (operation, before["previous"]["id"])
-
-    def history():
-        if queue_fd is None:
-            return observe_completed_learning_history(
-                EpochReceipts(EPOCH_ROOT, owner_uid=0), None, exclude=exclude)
-        queue, receipts = _original_epoch_queue()
-        if queue.root != PRODUCER_ROOT or queue.uid != 0 or receipts.root != EPOCH_ROOT:
-            raise OriginalSourceGateRefused("S14_RUNNING_LEARNING_CHECKPOINT_HISTORY_SCOPE")
-        with queue.inherited_exclusive(queue_fd):
-            return observe_completed_learning_history(receipts, queue, exclude=exclude)
-
+    if reattest:
+        _validate_running_learning_checkpoint(before)
     def observe():
         require_lifecycle_lock()
         assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
@@ -2827,7 +2873,8 @@ def native_checkpoint_running_learning_prepared_fd9(
         proof = native_recheck_running_prepared_fd9(operation, raw_pipe,
             source=source, semantic=semantic, config_fd=config_fd,
             config_digest=config_digest, queue_fd=queue_fd,
-            learning_cutover=True, idle_pin=idle_pin)
+            learning_cutover=True, idle_pin=idle_pin,
+            **({"learning_checkpoint": before} if reattest else {}))
         if (type(proof) is not LockedRunningLearningPreimage or
                 (proof.producer.layout[0] == "idle") != (queue_fd is not None)):
             raise OriginalSourceGateRefused("S14_RUNNING_LEARNING_CHECKPOINT_PREIMAGE_CHANGED")
@@ -2835,7 +2882,10 @@ def native_checkpoint_running_learning_prepared_fd9(
         # The history reader brackets its own complete qualification; the
         # WAL writer repeats this joined observation once, not four full
         # archive/ACK scans for the same pre-cut checkpoint.
-        old_history = history()
+        try:
+            old_history = observe_running_learning_history_locked(before, queue_fd)
+        except PreviousPhysicalRefused:
+            raise OriginalSourceGateRefused("S14_RUNNING_LEARNING_CHECKPOINT_HISTORY_SCOPE") from None
         require_lifecycle_lock()
         assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
         if store.read() != before:
@@ -2843,6 +2893,25 @@ def native_checkpoint_running_learning_prepared_fd9(
         return proof, old_history
 
     proof, old_history = observe()
+    if reattest:
+        # Strip the existing field only for canonical serialization, never
+        # project an unmarked owner to a native reader or the WAL writer.
+        original = {key: value for key, value in before.items() if key != "running_predecessor"}
+        try:
+            expected = _running_learning_prepared_pin({**original, "phase": "prepared"}, proof, old_history)
+            if cancel:
+                expected["state"] = "running-learning-activating"
+        except SharedOperationError:
+            raise OriginalSourceGateRefused("S14_RUNNING_LEARNING_CHECKPOINT_WITNESS_CHANGED") from None
+        if expected != before["running_predecessor"]:
+            raise OriginalSourceGateRefused("S14_RUNNING_LEARNING_CHECKPOINT_WITNESS_CHANGED")
+        if transition:
+            result = store._transition_running_learning_cutover(before, proof, old_history,
+                observe, config_fd=config_fd, cancel=cancel)
+            return result, proof, old_history
+        if (observe() != (proof, old_history) or store.read() != before):
+            raise OriginalSourceGateRefused("S14_RUNNING_LEARNING_CHECKPOINT_WITNESS_CHANGED")
+        return before, proof, old_history
     result = store._checkpoint_running_learning_prepared(before, proof, old_history,
         observe, config_fd=config_fd)
     if (result != {**before, "running_predecessor":
@@ -2850,6 +2919,805 @@ def native_checkpoint_running_learning_prepared_fd9(
             store.read() != result):
         raise OriginalSourceGateRefused("S14_RUNNING_LEARNING_CHECKPOINT_READBACK_REQUIRED")
     return result, proof, old_history
+
+
+def _running_learning_install_record(operation: str, *, config_fd: int) -> tuple:
+    from auto_detect_original_lock_handoff import CONFIG_PATH, assert_inherited_config_fd
+    from shared_apply_operation import SharedApplyOperation, _validate_running_learning_checkpoint
+    from voice_ipfw_adapter import require_lifecycle_lock
+    require_lifecycle_lock()
+    if type(config_fd) is not int or config_fd != 4:
+        raise OriginalSourceGateRefused("S14_RUNNING_LEARNING_D15_CONFIG_FD")
+    assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
+    store = SharedApplyOperation(owner=0)
+    record = store.read()
+    if (type(record) is not dict or record.get("phase") != "activating" or
+            record.get("detail", {}).get("id") != operation or
+            record.get("running_predecessor", {}).get("schema") != 2):
+        raise OriginalSourceGateRefused("S14_RUNNING_LEARNING_D15_OWNER")
+    _validate_running_learning_checkpoint(record)
+    return store, record
+
+
+def _run_running_learning_d15_shell(action: str, operation: str, witness: str, *,
+                                     config_fd: int, queue_fd: int | None) -> None:
+    from neutral_schema3_quiescent_preimage import _run_bound_restore_joined, SCRIPT
+    command = ("/bin/sh", str(SCRIPT / "zapret_service.sh"),
+               "shared-apply-running-learning-d15", action, operation, witness)
+    if queue_fd is not None:
+        command += ("--inherited-queue",)
+    inherited = (9, config_fd) if queue_fd is None else (9, config_fd, queue_fd)
+    reply = _run_bound_restore_joined(command, pass_fds=inherited, budget=120, capture_output=True)
+    expected = b"running-learning-d15=" + (b"installed" if action == "prepare" else b"restored") + b"\n"
+    if reply.returncode != 0 or reply.stdout != expected:
+        raise OriginalSourceGateRefused("S14_RUNNING_LEARNING_D15_OUTCOME_UNCERTAIN")
+
+
+def native_install_running_learning_prelaunch_fd9(operation: str, witness: str, raw_pipe: bytes, *,
+                                                  source: SourceGateReceipt, semantic: OriginalSemanticReceipt,
+                                                  config_fd: int, config_digest: str,
+                                                  queue_fd: int | None = None, idle_pin: str | None = None):
+    """Claim and execute private physical D15 once; no Auto launch.
+
+    Never enter the installer from an already-pending ACTIVATING owner.
+    On an uncertain reply retain that obligation; recovery classifies the
+    physical image independently, even if the previous tree is still intact.
+    """
+    from auto_detect_original_lock_handoff import CONFIG_PATH, assert_inherited_config_fd
+    from auto_detect_epoch_receipts import MAX_EPOCHS
+    from neutral_schema3_previous_physical import attest_running_learning_install_locked
+    from shared_apply_operation import (SharedApplyOperation, _config_observation_witness,
+        _validate_running_learning_prepared)
+    from shared_apply_seal import WORK
+    from voice_ipfw_adapter import require_lifecycle_lock
+    if type(config_fd) is not int or config_fd != 4:
+        raise OriginalSourceGateRefused("S14_RUNNING_LEARNING_D15_CONFIG_FD")
+    require_lifecycle_lock()
+    assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
+    store = SharedApplyOperation(owner=0)
+    before = store.read()
+    if (type(before) is not dict or before.get("phase") != "prepared" or
+            before.get("detail", {}).get("id") != operation or
+            before.get("running_predecessor", {}).get("schema") != 2 or
+            before["detail"]["base"] != config_digest):
+        raise OriginalSourceGateRefused("S14_RUNNING_LEARNING_D15_FRESH_CLAIM_REQUIRED")
+    _validate_running_learning_prepared(before)
+    # D16 must preserve the entire pinned history, not reclaim it after
+    # stopping the old owner. Fail before the first physical cut.
+    if before["running_predecessor"]["history"][2] >= MAX_EPOCHS:
+        raise OriginalSourceGateRefused("S14_RUNNING_LEARNING_HISTORY_CAPACITY")
+    plan_hash = verify_seal(WORK / operation, owner=0)["sha256"]["plan.json"]
+    if witness != _config_observation_witness(before["detail"], plan_hash, config_digest):
+        raise OriginalSourceGateRefused("S14_RUNNING_LEARNING_D15_CONFIG_WITNESS")
+    record, _, _ = native_transition_running_learning_cutover_fd9(operation, raw_pipe,
+        source=source, semantic=semantic, config_fd=config_fd, config_digest=config_digest,
+        queue_fd=queue_fd, idle_pin=idle_pin)
+    args = dict(config_fd=config_fd, witness=witness, queue_fd=queue_fd)
+    attest_running_learning_install_locked(record, stage="before", **args)
+    _run_running_learning_d15_shell("prepare", operation, witness, config_fd=config_fd, queue_fd=queue_fd)
+    receipt = attest_running_learning_install_locked(record, stage="prelaunch", **args)
+    if store.read() != record:
+        raise OriginalSourceGateRefused("S14_RUNNING_LEARNING_D15_OWNER_CHANGED")
+    return receipt
+
+
+def native_claim_running_learning_bootstrap_fd9(operation: str, witness: str, *, config_fd: int) -> dict:
+    """Claim pristine base provisioning at exact D15, before releasing FD4.
+
+    No P2a exists in this branch. Caller MUST close its original Config
+    FD4 before entering the private fresh-base context below. No launch.
+    """
+    from auto_detect_storage import _pristine_base_pin, ENGINE_USER, ROOT
+    from auto_detect_owner import _observe_managed_config_image
+    from neutral_schema3_previous_physical import attest_running_learning_install_locked
+    import pwd
+    store, record = _running_learning_install_record(operation, config_fd=config_fd)
+    marker = record["running_predecessor"]
+    if (marker["producer"]["layout"][0] not in ("absent", "empty") or
+            "bootstrap" in marker or "d16" in marker):
+        raise OriginalSourceGateRefused("S14_RUNNING_LEARNING_BOOTSTRAP_FRESH_REQUIRED")
+    before = attest_running_learning_install_locked(record, stage="prelaunch",
+        config_fd=config_fd, witness=witness)
+    saved = _observe_managed_config_image(record["previous"], record["previous_manifest"], config_fd)
+    native_user = pwd.getpwnam(ENGINE_USER)
+    if native_user.pw_uid <= 0 or native_user.pw_gid <= 0:
+        raise OriginalSourceGateRefused("S14_RUNNING_LEARNING_BOOTSTRAP_ENGINE")
+    expected = _pristine_base_pin(ROOT, uid=0, engine_gid=native_user.pw_gid)
+    if (json.loads(json.dumps(expected[1])) != marker["producer"]["layout"] or
+            attest_running_learning_install_locked(record, stage="prelaunch",
+                config_fd=config_fd, witness=witness) != before or
+            _pristine_base_pin(ROOT, uid=0, engine_gid=native_user.pw_gid) != expected or
+            _observe_managed_config_image(record["previous"], record["previous_manifest"], config_fd) != saved or
+            store.read() != record):
+        raise OriginalSourceGateRefused("S14_RUNNING_LEARNING_BOOTSTRAP_PREIMAGE_CHANGED")
+    result = {**record, "running_predecessor": {**marker, "bootstrap": {
+        "state": "claimed", "parent": list(expected[0]), "config_raw_sha256": saved[1]}}}
+    if store._persist_record(result) != result or store.read() != result:
+        raise OriginalSourceGateRefused("S14_RUNNING_LEARNING_BOOTSTRAP_CLAIM_READBACK")
+    return result
+
+
+def _running_learning_bootstrap_no_fd4(*, fresh: bool = False) -> None:
+    """Private context reserves FD3/P2a and requires Config FD4 closed."""
+    for number in ((3, 4) if fresh else (4,)):
+        try:
+            os.fstat(number)
+        except OSError as exc:
+            if exc.errno != errno.EBADF:
+                raise
+        else:
+            raise OriginalSourceGateRefused("S14_RUNNING_LEARNING_BOOTSTRAP_DESCRIPTOR_BUSY")
+
+
+def _running_learning_bootstrap_probe_config_released(expected_sha256: str) -> None:
+    """One short nonblocking probe BEFORE P2a; never a Config writer.
+
+    Closed FD4 in a child alone cannot prove its parent unlocked Config.
+    Verify the original inode, exact raw image, and release the probe OFD
+    before creating a base file or acquiring P2a. A busy Config refuses.
+    """
+    import fcntl
+    from auto_detect_original_lock_handoff import CONFIG_PATH
+    _running_learning_bootstrap_no_fd4(fresh=True)
+    path = CONFIG_PATH
+    parent = path.parent.lstat()
+    def pin(st):
+        return (st.st_dev, st.st_ino, st.st_mode, st.st_uid, st.st_gid,
+                st.st_nlink, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        info = os.fstat(fd)
+        if (not stat.S_ISDIR(parent.st_mode) or parent.st_mode & 0o022 or
+                not stat.S_ISREG(info.st_mode) or info.st_mode & 0o022 or
+                info.st_uid != parent.st_uid or info.st_gid != parent.st_gid or info.st_gid != 0 or
+                info.st_nlink != 1 or not 0 < info.st_size <= MAX_XML or
+                pin(path.lstat()) != pin(info)):
+            raise OriginalSourceGateRefused("S14_RUNNING_LEARNING_BOOTSTRAP_CONFIG_SCOPE")
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise OriginalSourceGateRefused("S14_RUNNING_LEARNING_BOOTSTRAP_CONFIG_BUSY") from None
+        raw = os.pread(fd, info.st_size + 1, 0)
+        if (len(raw) != info.st_size or hashlib.sha256(raw).hexdigest() != expected_sha256 or
+                pin(os.fstat(fd)) != pin(info) or pin(path.lstat()) != pin(info)):
+            raise OriginalSourceGateRefused("S14_RUNNING_LEARNING_BOOTSTRAP_CONFIG_CHANGED")
+    finally:
+        os.close(fd)
+    _running_learning_bootstrap_no_fd4(fresh=True)
+
+
+@contextmanager
+def native_prepare_running_learning_bootstrap_fd9(operation: str, *, claim: dict):
+    """Prepare fresh base and hold the original P2a BEFORE opening Config.
+
+    Only the durable, unused D15 bootstrap claim authorizes this context.
+    Retain the original absent/empty preimage separately from the fresh
+    idle base. Do not recover/replay a lost claim or partially created root.
+    The returned FD3 is not a launch permit. A later joined FD4 observer
+    must qualify the exact ready image; ordinary D15/D16 remain fenced.
+    """
+    import pwd
+    from auto_detect_storage import (_pristine_base_pin, _prepare_pristine_learning_base,
+        ROOT, ENGINE_USER)
+    from auto_detect_post_drop import _original_epoch_queue
+    from neutral_schema3_previous_physical import (_learning_producer_layout,
+        observe_running_learning_history_locked)
+    from neutral_schema3_quiescent_preimage import (_verify_idle_producer, _zero_processes,
+        PRODUCER_ROOT, EPOCH_ROOT, DAEMON_PID)
+    from shared_apply_operation import SharedApplyOperation, _validate_running_learning_checkpoint
+    from voice_ipfw_adapter import require_lifecycle_lock
+    from voice_live_inspect import CHILD_PID, MONITOR_PID
+    if (not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
+            type(operation) is not str or not _ID.fullmatch(operation) or ROOT != PRODUCER_ROOT):
+        raise OriginalSourceGateRefused("S14_RUNNING_LEARNING_BOOTSTRAP_SCOPE")
+    require_lifecycle_lock()
+    store = SharedApplyOperation(owner=0)
+    record = store.read()
+    if (type(claim) is not dict or record != claim or
+            type(record) is not dict or record.get("phase") != "activating" or
+            record.get("detail", {}).get("id") != operation or
+            record.get("running_predecessor", {}).get("bootstrap", {}).get("state") != "claimed"):
+        raise OriginalSourceGateRefused("S14_RUNNING_LEARNING_BOOTSTRAP_CLAIM_REQUIRED")
+    _validate_running_learning_checkpoint(record)
+    marker = record["running_predecessor"]
+    boot = marker["bootstrap"]
+    original = marker["producer"]["layout"]
+    expected = (tuple(boot["parent"]), ("absent",) if original[0] == "absent" else
+        ("empty", tuple(original[1])))
+    identity = pwd.getpwnam(ENGINE_USER)
+    if identity.pw_uid <= 0 or identity.pw_gid <= 0:
+        raise OriginalSourceGateRefused("S14_RUNNING_LEARNING_BOOTSTRAP_ENGINE")
+    def owner():
+        require_lifecycle_lock()
+        _running_learning_bootstrap_no_fd4()
+        if store.read() != record:
+            raise OriginalSourceGateRefused("S14_RUNNING_LEARNING_BOOTSTRAP_OWNER_CHANGED")
+        _zero_processes((CHILD_PID, MONITOR_PID, DAEMON_PID))
+    def history():
+        if json.loads(json.dumps(observe_running_learning_history_locked(record, None))) != marker["history"]:
+            raise OriginalSourceGateRefused("S14_RUNNING_LEARNING_BOOTSTRAP_HISTORY_CHANGED")
+    _running_learning_bootstrap_no_fd4(fresh=True)
+    owner()
+    history()
+    if _pristine_base_pin(ROOT, uid=0, engine_gid=identity.pw_gid) != expected:
+        raise OriginalSourceGateRefused("S14_RUNNING_LEARNING_BOOTSTRAP_PREIMAGE_CHANGED")
+    owner()
+    _running_learning_bootstrap_probe_config_released(boot["config_raw_sha256"])
+    owner()
+    # Durable one-shot write claim. If its reply is lost, the unused
+    # preflight claim cannot be replayed, even while the root is untouched.
+    provisioning = {**record, "running_predecessor": {**marker, "bootstrap": {
+        **boot, "state": "provisioning"}}}
+    if store._persist_record(provisioning) != provisioning or store.read() != provisioning:
+        raise OriginalSourceGateRefused("S14_RUNNING_LEARNING_BOOTSTRAP_PROVISION_READBACK")
+    record = provisioning
+    owner()
+    _running_learning_bootstrap_probe_config_released(boot["config_raw_sha256"])
+    _prepare_pristine_learning_base(ROOT, uid=0, engine_gid=identity.pw_gid, expected=expected)
+    owner()
+    _running_learning_bootstrap_probe_config_released(boot["config_raw_sha256"])
+    queue, receipts = _original_epoch_queue()
+    if queue.root != ROOT or queue.uid != 0 or receipts.root != EPOCH_ROOT:
+        raise OriginalSourceGateRefused("S14_RUNNING_LEARNING_BOOTSTRAP_ORIGINAL_SCOPE")
+    with queue.exclusive(fresh_only=True):
+        if queue.locked_fd != 3:
+            raise OriginalSourceGateRefused("S14_RUNNING_LEARNING_BOOTSTRAP_FD3_REQUIRED")
+        def observe():
+            owner()
+            st = ROOT.parent.lstat()
+            if (st.st_dev, st.st_ino, st.st_mode, st.st_uid, st.st_gid) != expected[0]:
+                raise OriginalSourceGateRefused("S14_RUNNING_LEARNING_BOOTSTRAP_PARENT_CHANGED")
+            layout = _learning_producer_layout(ROOT, queue.locked_fd)
+            rows = _verify_idle_producer(queue, receipts)
+            history()
+            if _learning_producer_layout(ROOT, queue.locked_fd) != layout:
+                raise OriginalSourceGateRefused("S14_RUNNING_LEARNING_BOOTSTRAP_LAYOUT_CHANGED")
+            return {"layout": json.loads(json.dumps(layout)), "rows": json.loads(json.dumps(rows))}
+        observed = observe()
+        if observe() != observed:
+            raise OriginalSourceGateRefused("S14_RUNNING_LEARNING_BOOTSTRAP_POSTIMAGE_CHANGED")
+        result = {**record, "running_predecessor": {**marker, "bootstrap": {
+            **boot, "state": "ready", "producer": observed}}}
+        if store._persist_record(result) != result or store.read() != result:
+            raise OriginalSourceGateRefused("S14_RUNNING_LEARNING_BOOTSTRAP_READY_READBACK")
+        record = result
+        if observe() != observed:
+            raise OriginalSourceGateRefused("S14_RUNNING_LEARNING_BOOTSTRAP_READY_CHANGED")
+        try:
+            yield queue
+        finally:
+            _running_learning_bootstrap_no_fd4()
+
+
+def native_cancel_running_learning_bootstrap_fd9(operation: str, witness: str, *, config_fd: int) -> dict:
+    """Cancel only a fully unchanged pre-base claim, never a partial base.
+
+    This is an original warm D15 recovery prerequisite. Keep a cancelled
+    marker until D15 restore closes the whole WAL: no second provisioning.
+    Config has been reacquired without P2a only because it is still absent.
+    """
+    from neutral_schema3_previous_physical import attest_running_learning_install_locked
+    store, record = _running_learning_install_record(operation, config_fd=config_fd)
+    marker = record["running_predecessor"]
+    boot = marker.get("bootstrap", {})
+    if boot.get("state") not in ("claimed", "provisioning"):
+        raise OriginalSourceGateRefused("S14_RUNNING_LEARNING_BOOTSTRAP_PRISTINE_REQUIRED")
+    args = dict(config_fd=config_fd, witness=witness)
+    before = attest_running_learning_install_locked(record, stage="bootstrap-pristine", **args)
+    if (attest_running_learning_install_locked(record, stage="bootstrap-pristine", **args) != before or
+            store.read() != record):
+        raise OriginalSourceGateRefused("S14_RUNNING_LEARNING_BOOTSTRAP_CANCEL_CHANGED")
+    result = {**record, "running_predecessor": {**marker, "bootstrap": {**boot, "state": "cancelled"}}}
+    if store._persist_record(result) != result or store.read() != result or (
+            attest_running_learning_install_locked(result, stage="prelaunch", **args) != before[0]):
+        raise OriginalSourceGateRefused("S14_RUNNING_LEARNING_BOOTSTRAP_CANCEL_READBACK")
+    return result
+
+
+def _running_learning_bootstrap_close_image(marker: dict) -> tuple:
+    """Read exact zero-byte base and namespace, without opening a new P2a."""
+    from auto_detect_storage import ROOT, _secure, ROOT_MODE, FILE_MODE, PENDING_MODE
+    from auto_detect_post_drop import _d16_directory_pin, _d16_file_pin, _d16_file_pins_digest
+    boot = marker["bootstrap"]
+    base = boot["producer"]
+    layout = marker.get("d16", {}).get("producer_layout", base["layout"])
+    parent = ROOT.parent.lstat()
+    if list((parent.st_dev, parent.st_ino, parent.st_mode, parent.st_uid, parent.st_gid)) != boot["parent"]:
+        raise OriginalSourceGateRefused("S14_RUNNING_LEARNING_BOOTSTRAP_CLOSE_PARENT")
+    gid = layout[1][4]
+    _secure(ROOT, directory=True, uid=0, gid=gid, mode=ROOT_MODE)
+    _secure(ROOT / "pending", directory=True, uid=0, gid=0, mode=PENDING_MODE)
+    lock = _secure(ROOT / "worker.lock", directory=False, uid=0, gid=0, mode=0o600, links=1)
+    lock_layout = (lock.st_dev, lock.st_ino, lock.st_mode, lock.st_uid, lock.st_gid,
+                   lock.st_nlink, lock.st_mtime_ns, lock.st_ctime_ns)
+    if (json.loads(json.dumps(("idle", _d16_directory_pin(ROOT),
+            _d16_directory_pin(ROOT / "pending"), lock_layout))) != layout or
+            set(os.listdir(ROOT)) != {"pending", "inbox.txt", "debug.log", "worker.lock"} or
+            list((ROOT / "pending").iterdir()) or lock.st_size):
+        raise OriginalSourceGateRefused("S14_RUNNING_LEARNING_BOOTSTRAP_CLOSE_LAYOUT")
+    pins = []
+    for name, row in zip(("inbox.txt", "debug.log"), base["rows"]):
+        path = ROOT / name
+        info = _secure(path, directory=False, uid=0, gid=gid, mode=FILE_MODE, links=1)
+        pin = _d16_file_pin(info)
+        if [info.st_dev, info.st_ino, info.st_size, hashlib.sha256(b"").hexdigest()] != row or info.st_size:
+            raise OriginalSourceGateRefused("S14_RUNNING_LEARNING_BOOTSTRAP_CLOSE_DATA")
+        pins.append(pin)
+    if ("d16" in marker and _d16_file_pins_digest(tuple(pins)) != marker["d16"]["base_sha256"]):
+        raise OriginalSourceGateRefused("S14_RUNNING_LEARNING_BOOTSTRAP_CLOSE_FILE_PIN")
+    return (*pins, _d16_file_pin(lock))
+
+
+def native_claim_running_learning_bootstrap_close_fd9(operation: str, witness: str, *,
+                                                       config_fd: int, queue_fd: int) -> dict:
+    """One original close claim while P2a/FD4 are still joined."""
+    from neutral_schema3_previous_physical import attest_running_learning_install_locked
+    from auto_detect_post_drop import _d16_file_pins_digest
+    store, record = _running_learning_install_record(operation, config_fd=config_fd)
+    marker = record["running_predecessor"]
+    boot = marker.get("bootstrap", {})
+    d16 = marker.get("d16", {}).get("state")
+    if boot.get("state") != "ready" or d16 not in (None, "cleaned") or queue_fd != 3:
+        raise OriginalSourceGateRefused("S14_RUNNING_LEARNING_BOOTSTRAP_CLOSE_SCOPE")
+    args = dict(config_fd=config_fd, witness=witness, queue_fd=queue_fd,
+                stage="d16-cleaned" if d16 else "bootstrap-ready")
+    before = attest_running_learning_install_locked(record, **args)
+    pins = _running_learning_bootstrap_close_image(marker)
+    if (attest_running_learning_install_locked(record, **args) != before or
+            _running_learning_bootstrap_close_image(marker) != pins or store.read() != record):
+        raise OriginalSourceGateRefused("S14_RUNNING_LEARNING_BOOTSTRAP_CLOSE_CHANGED")
+    result = {**record, "running_predecessor": {**marker, "bootstrap": {
+        **boot, "state": "closing", "close_sha256": _d16_file_pins_digest(pins)}}}
+    if store._persist_record(result) != result or store.read() != result or (
+            attest_running_learning_install_locked(result, **args) != before or
+            _running_learning_bootstrap_close_image(result["running_predecessor"]) != pins):
+        raise OriginalSourceGateRefused("S14_RUNNING_LEARNING_BOOTSTRAP_CLOSE_READBACK")
+    return result
+
+
+def native_close_running_learning_bootstrap_fd9(operation: str, *, claim: dict) -> dict:
+    """Erase only an exact fresh idle base, AFTER the sole P2a OFD closes.
+
+    All native queue owners use the same FD9. No P2a or Config writer is
+    introduced here. A full all-PID census includes retained lock FDs;
+    an uncertain erasing claim or partial deletion is never replayed.
+    Caller must rejoin Config and qualify D15 before restoring List.
+    """
+    from auto_detect_storage import ROOT, _pristine_base_pin, ENGINE_USER
+    from auto_detect_post_drop import _d16_file_pin, _d16_file_pins_digest, _d16_directory_pin
+    from auto_detect_fd import FDState, _probe_attested_original_inode
+    from neutral_schema3_previous_physical import observe_running_learning_history_locked
+    from neutral_schema3_quiescent_preimage import PRODUCER_ROOT, _zero_processes, DAEMON_PID
+    from voice_live_inspect import CHILD_PID, MONITOR_PID
+    from voice_ipfw_adapter import require_lifecycle_lock
+    from shared_apply_operation import SharedApplyOperation, _validate_running_learning_checkpoint
+    import pwd
+    if not sys.platform.startswith("freebsd") or os.geteuid() != 0 or ROOT != PRODUCER_ROOT:
+        raise OriginalSourceGateRefused("S14_RUNNING_LEARNING_BOOTSTRAP_CLOSE_SCOPE")
+    require_lifecycle_lock()
+    _running_learning_bootstrap_no_fd4(fresh=True)
+    store = SharedApplyOperation(owner=0)
+    record = store.read()
+    if (type(claim) is not dict or record != claim or type(record) is not dict or
+            record.get("phase") != "activating" or record.get("detail", {}).get("id") != operation or
+            record.get("running_predecessor", {}).get("bootstrap", {}).get("state") != "closing"):
+        raise OriginalSourceGateRefused("S14_RUNNING_LEARNING_BOOTSTRAP_CLOSE_CLAIM_REQUIRED")
+    _validate_running_learning_checkpoint(record)
+    marker = record["running_predecessor"]
+    boot = marker["bootstrap"]
+    original = marker["producer"]["layout"]
+    expected_history = marker.get("d16", {}).get("history", marker["history"])
+    layout = marker.get("d16", {}).get("producer_layout", boot["producer"]["layout"])
+    def owner():
+        require_lifecycle_lock()
+        # The bounded census and descriptor-relative eraser may use FD3/4
+        # as short read-only file/directory handles. Only the external
+        # boundary requires these slots vacant; neither is a P2a/Config OFD.
+        if store.read() != record:
+            raise OriginalSourceGateRefused("S14_RUNNING_LEARNING_BOOTSTRAP_CLOSE_OWNER")
+        _zero_processes((CHILD_PID, MONITOR_PID, DAEMON_PID))
+        if json.loads(json.dumps(observe_running_learning_history_locked(record, None))) != expected_history:
+            raise OriginalSourceGateRefused("S14_RUNNING_LEARNING_BOOTSTRAP_CLOSE_HISTORY")
+        return True
+    def observe():
+        owner()
+        pins = _running_learning_bootstrap_close_image(marker)
+        if _d16_file_pins_digest(pins) != boot["close_sha256"]:
+            raise OriginalSourceGateRefused("S14_RUNNING_LEARNING_BOOTSTRAP_CLOSE_PIN")
+        return pins
+    _running_learning_bootstrap_probe_config_released(boot["config_raw_sha256"])
+    pins = observe()
+    names = ("inbox.txt", "debug.log", "worker.lock")
+    for name, pin in zip(names, pins):
+        if _probe_attested_original_inode(ROOT / name, pin[0], pin[1],
+                writer_gid=None if name == "worker.lock" else layout[1][4],
+                attest_owner=owner) is not FDState.DRAINED:
+            raise OriginalSourceGateRefused("S14_RUNNING_LEARNING_BOOTSTRAP_CLOSE_FD_BUSY")
+    _running_learning_bootstrap_no_fd4(fresh=True)
+    if observe() != pins:
+        raise OriginalSourceGateRefused("S14_RUNNING_LEARNING_BOOTSTRAP_CLOSE_CHANGED")
+    erasing = {**record, "running_predecessor": {**marker, "bootstrap": {**boot, "state": "erasing"}}}
+    if store._persist_record(erasing) != erasing or store.read() != erasing:
+        raise OriginalSourceGateRefused("S14_RUNNING_LEARNING_BOOTSTRAP_ERASE_READBACK")
+    record = erasing
+    _running_learning_bootstrap_probe_config_released(boot["config_raw_sha256"])
+    if observe() != pins:
+        raise OriginalSourceGateRefused("S14_RUNNING_LEARNING_BOOTSTRAP_ERASE_CHANGED")
+    # FD9 excludes all original native queue creators. Fixed-name removals
+    # under a verified directory FD; remove worker.lock LAST, after the
+    # inbox and pending directory no longer qualify any queue entrypoint.
+    # All fstat inspector FDs have closed before the first deletion.
+    from contextlib import ExitStack
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    with ExitStack() as stack:
+        parent_fd = os.open(ROOT.parent, flags)
+        stack.callback(os.close, parent_fd)
+        root_fd = os.open(ROOT.name, flags, dir_fd=parent_fd)
+        stack.callback(os.close, root_fd)
+        def identity(st):
+            return (st.st_dev, st.st_ino, st.st_mode, st.st_uid, st.st_gid)
+        def named():
+            owner()
+            if (list(identity(os.fstat(parent_fd))) != boot["parent"] or
+                    list(identity(ROOT.parent.lstat())) != boot["parent"] or
+                    identity(os.fstat(root_fd)) != tuple(layout[1][:5]) or
+                    identity(os.stat(ROOT.name, dir_fd=parent_fd, follow_symlinks=False)) != tuple(layout[1][:5])):
+                raise OriginalSourceGateRefused("S14_RUNNING_LEARNING_BOOTSTRAP_ERASE_DIRECTORY")
+        named()
+        if observe() != pins:
+            raise OriginalSourceGateRefused("S14_RUNNING_LEARNING_BOOTSTRAP_ERASE_CHANGED")
+        for name, pin in zip(names[:2], pins[:2]):
+            named()
+            if _d16_file_pin(os.stat(name, dir_fd=root_fd, follow_symlinks=False)) != pin:
+                raise OriginalSourceGateRefused("S14_RUNNING_LEARNING_BOOTSTRAP_ERASE_INODE")
+            os.unlink(name, dir_fd=root_fd)
+        named()
+        if _d16_directory_pin(ROOT / "pending") != tuple(layout[2]):
+            raise OriginalSourceGateRefused("S14_RUNNING_LEARNING_BOOTSTRAP_ERASE_PENDING")
+        os.rmdir("pending", dir_fd=root_fd)  # refuses nonempty pending
+        named()
+        if (set(os.listdir(root_fd)) != {"worker.lock"} or
+                _d16_file_pin(os.stat("worker.lock", dir_fd=root_fd, follow_symlinks=False)) != pins[2]):
+            raise OriginalSourceGateRefused("S14_RUNNING_LEARNING_BOOTSTRAP_ERASE_LOCK")
+        os.unlink("worker.lock", dir_fd=root_fd)
+        os.fsync(root_fd)
+        named()
+        if os.listdir(root_fd):
+            raise OriginalSourceGateRefused("S14_RUNNING_LEARNING_BOOTSTRAP_ERASE_RESIDUE")
+        if original[0] == "absent":
+            os.rmdir(ROOT.name, dir_fd=parent_fd)
+        os.fsync(parent_fd)
+    _running_learning_bootstrap_no_fd4(fresh=True)
+    owner()
+    _running_learning_bootstrap_probe_config_released(boot["config_raw_sha256"])
+    def closed_image():
+        parent, post = _pristine_base_pin(ROOT, uid=0, engine_gid=pwd.getpwnam(ENGINE_USER).pw_gid)
+        if (list(parent) != boot["parent"] or post[0] != original[0] or
+                (post[0] == "empty" and list(post[1][:6]) != original[1][:6])):
+            raise OriginalSourceGateRefused("S14_RUNNING_LEARNING_BOOTSTRAP_ERASE_POSTIMAGE")
+        return json.loads(json.dumps(post))
+    closed = closed_image()
+    result = {**record, "running_predecessor": {**marker, "bootstrap": {
+        **boot, "state": "closed", "closed_layout": closed}}}
+    if closed_image() != closed or store.read() != record or store._persist_record(result) != result or store.read() != result:
+        raise OriginalSourceGateRefused("S14_RUNNING_LEARNING_BOOTSTRAP_CLOSED_READBACK")
+    record = result
+    owner()
+    if closed_image() != closed:
+        raise OriginalSourceGateRefused("S14_RUNNING_LEARNING_BOOTSTRAP_CLOSED_CHANGED")
+    return result
+
+
+def native_prepare_running_learning_d16_fd9(operation: str, witness: str, *,
+                                            config_fd: int, queue_fd: int) -> dict:
+    """One original private D16 pretraffic seed, not a launch permit.
+
+    Use the original inherited idle producer or its exact ready bootstrap
+    base under the same P2a. A durable claim precedes
+    the first new inode; an uncertain reply/partial mutation is not retried.
+    The old engine stays stopped, the old firewall and Config stay intact.
+    """
+    from auto_detect_post_drop import (_learning_release_sources, _qualified_learning_sources,
+        _original_epoch_queue, _witness_line_learning, _d16_file_pins_digest, ROOT)
+    from auto_detect_storage import prepare_inherited_learning_inboxes
+    from neutral_schema3_previous_physical import attest_running_learning_install_locked
+    from shared_apply_seal import WORK
+
+    store, record = _running_learning_install_record(operation, config_fd=config_fd)
+    marker = record["running_predecessor"]
+    boot = marker.get("bootstrap")
+    if (type(queue_fd) is not int or queue_fd != 3 or "d16" in marker or
+            (marker["producer"]["layout"][0] != "idle" if boot is None else boot["state"] != "ready")):
+        raise OriginalSourceGateRefused("S14_RUNNING_LEARNING_D16_FRESH_IDLE_REQUIRED")
+    args = dict(config_fd=config_fd, witness=witness, queue_fd=queue_fd)
+    stage = "bootstrap-ready" if boot is not None else "prelaunch"
+    initial = attest_running_learning_install_locked(record, stage=stage, **args)
+    ready = initial[0] if boot is not None else initial
+    work, candidate, sources = _learning_release_sources(WORK / operation / "release")
+    if work != WORK / operation or candidate != record["detail"]["candidate"]:
+        raise OriginalSourceGateRefused("S14_RUNNING_LEARNING_D16_SOURCE_CHANGED")
+    _, names = _qualified_learning_sources(sources, ROOT)
+    if (not names or attest_running_learning_install_locked(record, stage=stage, **args) != initial or
+            store.read() != record):
+        raise OriginalSourceGateRefused("S14_RUNNING_LEARNING_D16_PREIMAGE_CHANGED")
+    claimed = {**record, "running_predecessor": {**marker, "d16": {"state": "claimed"}}}
+    if store._persist_record(claimed) != claimed or store.read() != claimed:
+        raise OriginalSourceGateRefused("S14_RUNNING_LEARNING_D16_CLAIM_READBACK")
+    if attest_running_learning_install_locked(claimed, stage="d16-claim", **args)[0] != ready:
+        raise OriginalSourceGateRefused("S14_RUNNING_LEARNING_D16_CLAIM_CHANGED")
+    queue, _ = _original_epoch_queue()
+    with queue.inherited_exclusive(queue_fd):
+        prepare_inherited_learning_inboxes(queue, names)
+    before = attest_running_learning_install_locked(claimed, stage="d16-pretraffic", **args)
+    if before[0] != ready:
+        raise OriginalSourceGateRefused("S14_RUNNING_LEARNING_D16_PHYSICAL_CHANGED")
+    producer = before[1].producer
+    wire = _witness_line_learning(producer, sources)
+    history = marker["history"]
+    history = (history[0], None if history[1] is None else tuple(history[1]), *history[2:])
+    queue, receipts = _original_epoch_queue(names)
+    def attest():
+        return attest_running_learning_install_locked(claimed, stage="d16-pretraffic", **args) == before
+    with queue.inherited_exclusive(queue_fd):
+        seed = receipts.seal_learning_pretraffic(queue, workspace=work, candidate_sha256=candidate,
+            wire=wire, root_gid=0, engine_uid=producer.engine_uid, attest=attest,
+            preserved_history=(record["previous"]["id"], history))
+    after = attest_running_learning_install_locked(claimed, stage="d16-seeded", **args)
+    if (after[0] != ready or after[1].producer != producer or after[1].file_pins != before[1].file_pins or
+            after[1].layout != before[1].layout or after[3:] != before[3:] or
+            json.loads(after[1].seed_raw) != seed or
+            store.read() != claimed):
+        raise OriginalSourceGateRefused("S14_RUNNING_LEARNING_D16_SEED_CHANGED")
+    result = {**record, "running_predecessor": {**marker, "d16": {"state": "seeded",
+        "seed_sha256": hashlib.sha256(after[1].seed_raw).hexdigest(),
+        "seed_identity": json.loads(json.dumps(after[1].seed_identity)),
+        "producer_sha256": _d16_file_pins_digest(after[1].file_pins),
+        "base_sha256": _d16_file_pins_digest(after[1].file_pins[:2]),
+        "seed_layout_sha256": _d16_file_pins_digest(after[1].layout),
+        "seed_history_sha256": _d16_file_pins_digest(after[1].history)}}}
+    if store._persist_record(result) != result or store.read() != result or (
+            attest_running_learning_install_locked(result, stage="d16-seeded", **args) != after):
+        raise OriginalSourceGateRefused("S14_RUNNING_LEARNING_D16_SEED_READBACK")
+    return result
+
+
+def _running_learning_d16_transition(store, record, next_pin, *, stage: str, expected, args: dict):
+    """CAS around the same physical image. Never infer a grant from a lost reply."""
+    from neutral_schema3_previous_physical import attest_running_learning_install_locked
+    marker = record["running_predecessor"]
+    result = {**record, "running_predecessor": {**marker, "d16": next_pin}}
+    if (attest_running_learning_install_locked(record, stage=stage, **args) != expected or
+            store.read() != record or store._persist_record(result) != result or
+            store.read() != result or
+            attest_running_learning_install_locked(result, stage=stage, **args) != expected):
+        raise OriginalSourceGateRefused("S14_RUNNING_LEARNING_D16_TRANSITION_CHANGED")
+    return result
+
+
+def native_claim_running_learning_d16_shell_locked(operation: str, witness: str, action: str, *,
+                                                   config_fd: int, queue_fd: int) -> str:
+    """Consume one launch or graceful Stop in the original shell before mutation."""
+    from auto_detect_post_drop import _learning_release_sources, _witness_line_learning, _d16_drop_digest
+    from neutral_schema3_previous_physical import attest_running_learning_install_locked
+    from shared_apply_seal import WORK
+    store, record = _running_learning_install_record(operation, config_fd=config_fd)
+    pin = record["running_predecessor"].get("d16", {})
+    launch = action == "launch"
+    if (type(queue_fd) is not int or queue_fd != 3 or action not in ("launch", "stop") or
+            pin.get("state") != ("seeded" if launch else "launched")):
+        raise OriginalSourceGateRefused("S14_RUNNING_LEARNING_D16_SHELL_SCOPE")
+    args = dict(config_fd=config_fd, queue_fd=queue_fd, witness=witness)
+    stage = "d16-seeded" if launch else "d16-live"
+    before = attest_running_learning_install_locked(record, stage=stage, **args)
+    if launch:
+        work, candidate, sources = _learning_release_sources(WORK / operation / "release")
+        if work != WORK / operation or candidate != record["detail"]["candidate"]:
+            raise OriginalSourceGateRefused("S14_RUNNING_LEARNING_D16_LAUNCH_OWNER")
+        reply = candidate + ":" + _witness_line_learning(before[1].producer, sources)
+        claimed = {**pin, "state": "launching", "drop_sha256": _d16_drop_digest(before[1].file_pins)}
+    else:
+        child = before[0][0]
+        reply = str(child.pid) + ":" + " ".join(child.started.split())
+        claimed = {**pin, "state": "stopping"}
+    _running_learning_d16_transition(store, record, claimed, stage=stage, expected=before, args=args)
+    return reply
+
+
+def _run_learning_d16_shell(action, operation, witness, *, config_fd, queue_fd):
+    from neutral_schema3_quiescent_preimage import _run_bound_restore_joined, SCRIPT
+    command = ("/bin/sh", str(SCRIPT / "zapret_service.sh"), "shared-apply-running-learning-d16",
+               action, operation, witness, "--inherited-queue")
+    return _run_bound_restore_joined(command, pass_fds=(9, config_fd, queue_fd),
+                                     budget=120, capture_output=True)
+
+
+def native_launch_running_learning_d16_fd9(operation: str, witness: str, *, seeded: dict,
+                                           config_fd: int, queue_fd: int) -> dict:
+    """One private engine-only D16. The old firewall and Config still own the cut."""
+    from auto_detect_post_drop import _d16_drop_digest, _d16_file_pins_digest
+    from neutral_schema3_previous_physical import attest_running_learning_install_locked, _learning_child_digest
+    store, record = _running_learning_install_record(operation, config_fd=config_fd)
+    marker = record["running_predecessor"]
+    pin = marker.get("d16", {})
+    if (type(queue_fd) is not int or queue_fd != 3 or record != seeded or pin.get("state") != "seeded"):
+        raise OriginalSourceGateRefused("S14_RUNNING_LEARNING_D16_LAUNCH_FRESH_SEED")
+    args = dict(config_fd=config_fd, queue_fd=queue_fd, witness=witness)
+    before = attest_running_learning_install_locked(record, stage="d16-seeded", **args)
+    drop = _d16_drop_digest(before[1].file_pins)
+    expected = {**record, "running_predecessor": {**marker, "d16": {
+        **pin, "state": "launching", "drop_sha256": drop}}}
+    reply = _run_learning_d16_shell("launch", operation, **args)
+    if store.read() != expected:
+        raise OriginalSourceGateRefused("S14_RUNNING_LEARNING_D16_LAUNCH_OWNER_CHANGED")
+    if reply.returncode != 0 or reply.stdout != b"running-learning-d16=launched\n":
+        # Joined refusal may have stayed entirely pretraffic. Only an exact
+        # unchanged seed with zero processes can be returned to abort. A
+        # live child, new bytes, lost join or changed files remain fenced.
+        _running_learning_d16_transition(store, expected, {**pin, "state": "drained"},
+            stage="d16-seeded", expected=before, args=args)
+        raise OriginalSourceGateRefused("S14_RUNNING_LEARNING_D16_LAUNCH_REFUSED")
+    live = attest_running_learning_install_locked(expected, stage="d16-live", **args)
+    files = live[1].file_pins
+    if (live[2:] != before[2:] or _d16_drop_digest(files) != drop or
+            replace(live[1], file_pins=before[1].file_pins) != before[1]):
+        raise OriginalSourceGateRefused("S14_RUNNING_LEARNING_D16_POSTDROP_CHANGED")
+    launched = {**pin, "state": "launched", "child_sha256": _learning_child_digest(live[0]),
+        "producer_sha256": _d16_file_pins_digest(files), "base_sha256": _d16_file_pins_digest(files[:2])}
+    return _running_learning_d16_transition(store, expected, launched,
+        stage="d16-live", expected=live, args=args)
+
+
+def native_stop_running_learning_d16_fd9(operation: str, witness: str, *, config_fd: int,
+                                         queue_fd: int) -> dict:
+    """Warm pre-IPFW abort. Stop exactly the pinned engine before any zero-cut cleanup."""
+    from neutral_schema3_previous_physical import attest_running_learning_install_locked
+    store, record = _running_learning_install_record(operation, config_fd=config_fd)
+    marker = record["running_predecessor"]
+    pin = marker.get("d16", {})
+    if type(queue_fd) is not int or queue_fd != 3 or pin.get("state") != "launched":
+        raise OriginalSourceGateRefused("S14_RUNNING_LEARNING_D16_STOP_OWNER")
+    args = dict(config_fd=config_fd, queue_fd=queue_fd, witness=witness)
+    live = attest_running_learning_install_locked(record, stage="d16-live", **args)
+    expected = {**record, "running_predecessor": {**marker, "d16": {**pin, "state": "stopping"}}}
+    reply = _run_learning_d16_shell("stop", operation, **args)
+    if (reply.returncode != 0 or reply.stdout != b"running-learning-d16=stopped\n" or
+            store.read() != expected):
+        raise OriginalSourceGateRefused("S14_RUNNING_LEARNING_D16_STOP_UNCERTAIN")
+    after = attest_running_learning_install_locked(expected, stage="d16-seeded", **args)
+    if after[1:] != live[1:]:
+        raise OriginalSourceGateRefused("S14_RUNNING_LEARNING_D16_STOP_CHANGED")
+    drained = {**pin, "state": "drained"}
+    del drained["child_sha256"]
+    return _running_learning_d16_transition(store, expected, drained,
+        stage="d16-seeded", expected=after, args=args)
+
+
+def native_discard_running_learning_d16_fd9(operation: str, witness: str, *,
+                                            config_fd: int, queue_fd: int) -> dict:
+    """Close a prelaunch or fully drained zero-traffic D16 before D15 restore.
+
+    Do not repeat uncertain cleanup or infer closure from missing files. The
+    cleaned checkpoint binds the exact changed directory metadata for D15.
+    """
+    from auto_detect_post_drop import native_discard_running_learning_d16_zero_cut_locked
+    from neutral_schema3_previous_physical import attest_running_learning_install_locked
+    store, record = _running_learning_install_record(operation, config_fd=config_fd)
+    marker = record["running_predecessor"]
+    d16 = marker.get("d16", {})
+    if type(queue_fd) is not int or queue_fd != 3 or d16.get("state") not in ("seeded", "drained"):
+        raise OriginalSourceGateRefused("S14_RUNNING_LEARNING_D16_CLEANUP_FRESH_SEED_REQUIRED")
+    args = dict(config_fd=config_fd, witness=witness, queue_fd=queue_fd)
+    before = attest_running_learning_install_locked(record, stage="d16-seeded", **args)
+    if store.read() != record:
+        raise OriginalSourceGateRefused("S14_RUNNING_LEARNING_D16_CLEANUP_OWNER_CHANGED")
+    cleaning = {**record, "running_predecessor": {**marker, "d16": {**d16, "state": "cleaning"}}}
+    if store._persist_record(cleaning) != cleaning or store.read() != cleaning or (
+            attest_running_learning_install_locked(cleaning, stage="d16-seeded", **args) != before):
+        raise OriginalSourceGateRefused("S14_RUNNING_LEARNING_D16_CLEANUP_CLAIM_CHANGED")
+    after = native_discard_running_learning_d16_zero_cut_locked(cleaning, **args)
+    if after[0] != before[0] or after[3:] != before[3:] or store.read() != cleaning:
+        raise OriginalSourceGateRefused("S14_RUNNING_LEARNING_D16_CLEANUP_POSTIMAGE_CHANGED")
+    result = {**record, "running_predecessor": {**marker, "d16": {**d16, "state": "cleaned",
+        "producer_layout": json.loads(json.dumps(after[1].layout)),
+        "history": json.loads(json.dumps(after[1].history))}}}
+    stage = "d16-cleaned" if "bootstrap" in marker else "prelaunch"
+    expected = after if "bootstrap" in marker else after[0]
+    if store._persist_record(result) != result or store.read() != result or (
+            attest_running_learning_install_locked(result, stage=stage, **args) != expected):
+        raise OriginalSourceGateRefused("S14_RUNNING_LEARNING_D16_CLEANUP_READBACK")
+    return result
+
+
+def native_running_learning_step_locked(step: str, operation: str, witness: str, stream, *,
+                                         config_fd: int, queue_fd: int | None = None) -> str:
+    """Original PHP handoff under FD4. Never save Config or report Apply success."""
+    from auto_detect_owner import _observe_managed_config_image
+    from shared_apply_operation import _config_observation_witness
+    from shared_apply_seal import WORK
+
+    if (type(config_fd) is not int or config_fd != 4 or
+            (queue_fd is not None and (type(queue_fd) is not int or queue_fd != 3))):
+        raise OriginalSourceGateRefused("S14_RUNNING_LEARNING_HANDOFF_FDS")
+    args = dict(config_fd=config_fd, queue_fd=queue_fd)
+    if step == "prepare":
+        before, raw, source, semantic, idle = _read_managed_handoff_locked(
+            operation, witness, stream, running=True, cutover=True, **args)
+        image = _observe_managed_config_image(before["previous"], before["previous_manifest"], config_fd)
+        pins = dict(source=source, semantic=semantic, config_digest=before["detail"]["base"],
+                    idle_pin=idle, **args)
+        native_checkpoint_running_learning_prepared_fd9(operation, raw, **pins)
+        if _observe_managed_config_image(before["previous"], before["previous_manifest"], config_fd) != image:
+            raise OriginalSourceGateRefused("S14_RUNNING_LEARNING_HANDOFF_CONFIG_CHANGED")
+        native_install_running_learning_prelaunch_fd9(operation, witness, raw, **pins)
+        if queue_fd is None:
+            native_claim_running_learning_bootstrap_fd9(operation, witness, config_fd=config_fd)
+            return "claimed"
+        return "installed"
+    if step not in ("launch", "abort") or stream is not None:
+        raise OriginalSourceGateRefused("S14_RUNNING_LEARNING_HANDOFF_MODE")
+    _, record = _running_learning_install_record(operation, config_fd=config_fd)
+    plan_sha = verify_seal(WORK / operation, owner=0)["sha256"]["plan.json"]
+    detail = record["detail"]
+    if witness != _config_observation_witness(detail, plan_sha, detail["base"]):
+        raise OriginalSourceGateRefused("S14_RUNNING_LEARNING_HANDOFF_CONFIG_CHANGED")
+    _observe_managed_config_image(record["previous"], record["previous_manifest"], config_fd)
+    if step == "launch":
+        if queue_fd is None:
+            raise OriginalSourceGateRefused("S14_RUNNING_LEARNING_HANDOFF_P2A")
+        seeded = native_prepare_running_learning_d16_fd9(operation, witness, **args)
+        native_launch_running_learning_d16_fd9(operation, witness, seeded=seeded, **args)
+        return "launched"
+    marker = record["running_predecessor"]
+    state = marker.get("d16", {}).get("state")
+    boot = marker.get("bootstrap", {}).get("state")
+    if state == "launched":
+        native_stop_running_learning_d16_fd9(operation, witness, **args)
+        state = "drained"
+    if state in ("seeded", "drained"):
+        native_discard_running_learning_d16_fd9(operation, witness, **args)
+    if boot == "ready":
+        native_claim_running_learning_bootstrap_close_fd9(operation, witness, **args)
+        return "closing"
+    if boot in ("claimed", "provisioning") and queue_fd is None:
+        native_cancel_running_learning_bootstrap_fd9(operation, witness, config_fd=config_fd)
+    native_restore_running_learning_install_fd9(operation, witness, **args)
+    return "restored"
+
+
+def _fsync_running_learning_config(config_fd: int) -> None:
+    from auto_detect_original_lock_handoff import CONFIG_PATH, assert_inherited_config_fd
+    from voice_ipfw_adapter import require_lifecycle_lock
+    require_lifecycle_lock()
+    assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
+    os.fsync(config_fd)
+    assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
+
+
+def native_restore_running_learning_install_fd9(operation: str, witness: str, *,
+                                                config_fd: int, queue_fd: int | None = None) -> dict:
+    """Warm D15 abort after verified absence or closure of the candidate and seed.
+
+    Reuse the original exact quiescent restore and WAL writer. An old image
+    already restored after a lost reply needs readback only, not a second
+    restore or a second Start. Partial/foreign states stay ACTIVATING.
+    """
+    from neutral_schema3_previous_physical import attest_running_learning_install_locked
+    store, record = _running_learning_install_record(operation, config_fd=config_fd)
+    args = dict(config_fd=config_fd, witness=witness, queue_fd=queue_fd)
+    try:
+        first = attest_running_learning_install_locked(record, stage="restored", **args)
+    except (OSError, ValueError, RuntimeError, KeyError, TypeError):
+        attest_running_learning_install_locked(record, stage="prelaunch", **args)
+        _run_running_learning_d15_shell("restore", operation, witness, config_fd=config_fd, queue_fd=queue_fd)
+        first = attest_running_learning_install_locked(record, stage="restored", **args)
+    _fsync_running_learning_config(config_fd)
+    if attest_running_learning_install_locked(record, stage="restored", **args) != first or store.read() != record:
+        raise OriginalSourceGateRefused("S14_RUNNING_LEARNING_D15_RESTORE_CHANGED")
+    result = {key: value for key, value in record.items() if key != "running_predecessor"}
+    result["phase"] = "restored"
+    if store._persist_record(result) != result or store.read() != result:
+        raise OriginalSourceGateRefused("S14_RUNNING_LEARNING_D15_RESTORE_READBACK")
+    return result
 
 
 def native_begin_running_bound_promotion_fd9(
@@ -3356,19 +4224,27 @@ def _managed_handoff_wire(source: SourceGateReceipt, semantic: OriginalSemanticR
     return header + b"\n" + raw_pipe
 
 
-def native_write_managed_handoff_locked(operation: str, witness: str, stream, *, config_fd: int,
-                                        running: bool = False, queue_fd: int | None = None) -> dict:
-    """Private stdin from original FD9 parent, re-attested under native FD4.
+def _running_learning_scope(record, operation: str) -> dict:
+    if (type(record) is not dict or set(record) != {"schema", "phase", "detail", "previous",
+            "manifest", "previous_manifest"} or record["phase"] != "prepared" or
+            record["manifest"].get("schema") != 2 or record["previous_manifest"].get("schema") != 1 or
+            record["detail"]["id"] != operation or record["detail"]["page"] != "strategies" or
+            record["previous"]["page"] != "strategies" or
+            record["previous"]["candidate"] != record["detail"]["base"] or
+            record["detail"]["base"] == record["detail"]["candidate"] or
+            record["detail"]["changed_fields"] != ["hostlist.mode"]):
+        raise OriginalSourceGateRefused("S14_RUNNING_LEARNING_HANDOFF_SCOPE")
+    return record["detail"]
 
-    The transport carries observations only, never a phase grant. Rebuild
-    the typed source and decision from the original pinned seal, and reuse
-    the complete existing locked physical/CAS writer. No nested PHP call.
-    """
+
+def _read_managed_handoff_locked(operation: str, witness: str, stream, *, config_fd: int,
+                                  running: bool, queue_fd: int | None, cutover: bool = False):
+    """Rebuild the observation from the sealed source, never trust a wire decision."""
     from dataclasses import asdict
     from neutral_schema3_previous_physical import CompletePriorPreimage, COMMON_ACTIVE
     from auto_detect_original_lock_handoff import (CONFIG_PATH, assert_inherited_config_fd,
         prepared_learning_observation_locked)
-    from shared_apply_operation import SharedApplyOperation, _config_save_witness
+    from shared_apply_operation import SharedApplyOperation, _config_save_witness, _config_observation_witness
     from shared_apply_seal import WORK
     from voice_ipfw_adapter import require_lifecycle_lock
 
@@ -3383,8 +4259,14 @@ def native_write_managed_handoff_locked(operation: str, witness: str, stream, *,
     learning = queue_fd is not None and not running
     if learning and (type(queue_fd) is not int or queue_fd < 3 or queue_fd in (9, config_fd)):
         raise OriginalSourceGateRefused("S14_MANAGED_LEARNING_HANDOFF_LOCK_REQUIRED")
-    detail = _managed_handoff_scope(before, operation, running=running, learning=learning)
-    if witness != _config_save_witness(detail, verify_seal(WORK / operation, owner=0)["sha256"]["plan.json"]):
+    if cutover and (not running or config_fd != 4 or queue_fd not in (None, 3)):
+        raise OriginalSourceGateRefused("S14_RUNNING_LEARNING_HANDOFF_LOCK")
+    detail = (_running_learning_scope(before, operation) if cutover else
+              _managed_handoff_scope(before, operation, running=running, learning=learning))
+    plan_sha = verify_seal(WORK / operation, owner=0)["sha256"]["plan.json"]
+    expected = (_config_observation_witness(detail, plan_sha, detail["base"]) if cutover else
+                _config_save_witness(detail, plan_sha))
+    if witness != expected:
         raise OriginalSourceGateRefused("S10_MANAGED_HANDOFF_CONFIG_CHANGED")
     line = stream.readline(8194)
     if not line.endswith(b"\n") or len(line) > 8193:
@@ -3416,12 +4298,13 @@ def native_write_managed_handoff_locked(operation: str, witness: str, stream, *,
                 if k not in ("prior_pid", "supervisor_pid") and
                 not (running and k == "resolved_wan_device" and data[k] is None))):
         raise OriginalSourceGateRefused("S10_MANAGED_HANDOFF_PHYSICAL_INVALID")
+    auto = learning or cutover
     raw = stream.read(MAX_PIPE + 1)
     if len(raw) > MAX_PIPE or decode_pipe(raw)["mode"] not in (
-            (b"auto",) if learning else (b"all", b"list")):
+            (b"auto",) if auto else (b"all", b"list")):
         raise OriginalSourceGateRefused("S10_MANAGED_HANDOFF_SOURCE_INVALID")
     source = native_original_bound_effective_fd9(operation, raw,
-        **({"candidate_sha256": detail["candidate"]} if learning else {}), bound_record=before)
+        **({"candidate_sha256": detail["candidate"]} if auto else {}), bound_record=before)
     if _managed_handoff_digest(source) != header["source"]:
         raise OriginalSourceGateRefused("S10_MANAGED_HANDOFF_SOURCE_CHANGED")
     pin, old_pin = before["manifest"], before["previous_manifest"]
@@ -3456,10 +4339,9 @@ def native_write_managed_handoff_locked(operation: str, witness: str, stream, *,
         pin["root_sha256"], old_pin["root_sha256"], decision, physical,
         lifecycle_proposal=(_running_transaction_proposal(detail, source.requested_enabled, decision)
                             if running else _running_lifecycle_proposal(source.requested_enabled, decision)))
-    if running:
+    if running and not cutover:
         _attest_unchanged_restart_releases(before)
     idle_pin = header.get("idle_producer_sha256")
-    queue_args = {} if queue_fd is None else {"queue_fd": queue_fd}
     wire = (_managed_handoff_wire(source, semantic, raw, running=True,
                 unchanged_restart=_unchanged_running_restart(detail),
                 **({} if idle_pin is None else {"idle_pin": idle_pin})) if running else
@@ -3467,6 +4349,26 @@ def native_write_managed_handoff_locked(operation: str, witness: str, stream, *,
     if (_managed_handoff_digest(semantic) != header["semantic"] or
             wire != line + raw or store.read() != before):
         raise OriginalSourceGateRefused("S10_MANAGED_HANDOFF_SEMANTIC_CHANGED")
+    if cutover and (source.mode != "auto" or source.requested_enabled is not True or
+            source.native_candidate_sha256 != detail["candidate"] or candidate != (source.effective, True) or
+            old[1] is not True or semantic.lifecycle_proposal != "RESTART" or
+            decision.kind != "RESTART_REQUIRED"):
+        raise OriginalSourceGateRefused("S14_RUNNING_LEARNING_HANDOFF_DECISION")
+    return before, raw, source, semantic, idle_pin
+
+
+def native_write_managed_handoff_locked(operation: str, witness: str, stream, *, config_fd: int,
+                                        running: bool = False, queue_fd: int | None = None) -> dict:
+    """Private stdin from original FD9 parent, re-attested under native FD4.
+
+    The transport carries observations only, never a phase grant. Rebuild
+    the typed source and decision from the original pinned seal, and reuse
+    the complete existing locked physical/CAS writer. No nested PHP call.
+    """
+    before, raw, source, semantic, idle_pin = _read_managed_handoff_locked(
+        operation, witness, stream, config_fd=config_fd, running=running, queue_fd=queue_fd)
+    detail = before["detail"]
+    queue_args = {} if queue_fd is None else {"queue_fd": queue_fd}
     if running:
         activated, physical = native_begin_running_bound_promotion_fd9(operation, raw,
             source=source, semantic=semantic, config_fd=config_fd, config_digest=detail["base"],
@@ -3626,6 +4528,7 @@ def _running_bound_recovery_scope(operation: str, witness: str, *, config_fd: in
     if (type(record) is not dict or record.get("phase") not in
             ("activating", "activated", "config-saved") or
             "running_predecessor" not in record or "found" in record or
+            record["running_predecessor"].get("schema") != 1 or
             record["detail"]["id"] != operation or not _running_bound_page_scope(record)):
         raise OriginalSourceGateRefused("S13_RUNNING_RECOVERY_OWNER")
     detail = record["detail"]
@@ -3819,6 +4722,126 @@ def native_finish_running_bound_recovery_locked(operation: str, witness: str, *,
     if store.read() != result:
         raise OriginalSourceGateRefused("S13_RUNNING_RECOVERY_READBACK_REQUIRED")
     return result
+
+
+@contextmanager
+def native_running_learning_engine_fd9(operation: str, raw_pipe: bytes, *,
+                                        source: SourceGateReceipt, semantic: OriginalSemanticReceipt,
+                                        idle: tuple | None = None):
+    """Private, reversible D15/D16 boundary. No supervisor, new IPFW or Config save.
+
+    The caller owns FD9 throughout. The only exit at this stage is an
+    independently attested abort. A failed join is never a successful Apply.
+    """
+    from neutral_schema3_quiescent_preimage import (_run_bound_restore_joined,
+        _verify_idle_producer, PRODUCER_ROOT, EPOCH_ROOT)
+    from auto_detect_post_drop import _original_epoch_queue
+    from shared_apply_operation import SharedApplyOperation, _running_idle_producer_digest
+    from voice_ipfw_adapter import require_lifecycle_lock
+
+    require_lifecycle_lock()
+    store = SharedApplyOperation(owner=0)
+    before = store.read()
+    detail = _running_learning_scope(before, operation)
+    idle_pin = None if idle is None else _running_idle_producer_digest(idle)
+    wire = _managed_handoff_wire(source, semantic, raw_pipe, running=True, idle_pin=idle_pin)
+    if (source.generation != operation or source.mode != "auto" or source.requested_enabled is not True or
+            source.native_candidate_sha256 != detail["candidate"] or
+            semantic.candidate_root_sha256 != before["manifest"]["root_sha256"] or
+            semantic.previous_root_sha256 != before["previous_manifest"]["root_sha256"] or
+            semantic.lifecycle_proposal != "RESTART" or semantic.decision.kind != "RESTART_REQUIRED"):
+        raise OriginalSourceGateRefused("S14_RUNNING_LEARNING_PARENT_OWNER")
+
+    def current():
+        require_lifecycle_lock()
+        record = store.read()
+        if (type(record) is not dict or record.get("phase") != "activating" or
+                record.get("running_predecessor", {}).get("schema") != 2 or
+                {k: v for k, v in record.items() if k != "running_predecessor"} !=
+                {**before, "phase": "activating"}):
+            raise OriginalSourceGateRefused("S14_RUNNING_LEARNING_PARENT_CHANGED")
+        return record
+
+    def joined(step, queue, expected):
+        require_lifecycle_lock()
+        command = ["/usr/local/bin/php", str(Path(__file__).parent.parent / "shared_apply_config.php"),
+                   "running-learning-" + step, operation, "strategies"]
+        fds = (9,)
+        if queue is not None:
+            fd = queue.locked_fd
+            if type(fd) is not int or not 3 <= fd <= 1024 or fd == 9:
+                raise OriginalSourceGateRefused("S14_RUNNING_LEARNING_PARENT_QUEUE")
+            fds += (fd,)
+            command.append(f"--queue-fd={fd}")
+        if step == "prepare":
+            if store.read() != before:
+                raise OriginalSourceGateRefused("S14_RUNNING_LEARNING_PARENT_PREPARED")
+        else:
+            current()
+        reply = _run_bound_restore_joined(command, budget=330, capture_output=True,
+            pass_fds=fds, input_data=wire if step == "prepare" else None)
+        require_lifecycle_lock()
+        exact = json.dumps({"result":expected, "id":operation},separators=(",",":")).encode() + b"\n"
+        if reply.returncode != 0 or reply.stdout != exact:
+            raise OriginalSourceGateRefused("S14_RUNNING_LEARNING_PARENT_JOIN_UNCERTAIN")
+        if expected == "restored":
+            if store.read() != {**before, "phase": "restored"}:
+                raise OriginalSourceGateRefused("S14_RUNNING_LEARNING_PARENT_RESTORE")
+            return
+        record = current()
+        marker = record["running_predecessor"]
+        if ((expected in ("claimed","closing") and marker.get("bootstrap",{}).get("state") != expected) or
+                (expected == "installed" and ("d16" in marker or "bootstrap" in marker)) or
+                (expected == "launched" and marker.get("d16",{}).get("state") != "launched")):
+            raise OriginalSourceGateRefused("S14_RUNNING_LEARNING_PARENT_RECEIPT")
+        return record
+
+    def abortable():
+        record = store.read()
+        if record == before or (record and record.get("phase") == "prepared"):
+            return False
+        marker = current()["running_predecessor"]
+        # Never replay a physical or cleanup claim with an unknown outcome.
+        if marker.get("d16", {}).get("state") not in (None, "seeded", "drained", "launched", "cleaned"):
+            raise OriginalSourceGateRefused("S14_RUNNING_LEARNING_PARENT_UNCERTAIN")
+        return True
+
+    if idle is not None:
+        queue, receipts = _original_epoch_queue()
+        if queue.root != PRODUCER_ROOT or queue.uid != 0 or receipts.root != EPOCH_ROOT:
+            raise OriginalSourceGateRefused("S14_RUNNING_LEARNING_PARENT_QUEUE")
+        with queue.exclusive(existing_only=True):
+            if _verify_idle_producer(queue, receipts) != idle:
+                raise OriginalSourceGateRefused("S14_RUNNING_LEARNING_PARENT_IDLE")
+            try:
+                joined("prepare", queue, "installed")
+                yield joined("launch", queue, "launched")
+            finally:
+                if abortable():
+                    joined("abort", queue, "restored")
+                    if _verify_idle_producer(queue, receipts) != idle:
+                        raise OriginalSourceGateRefused("S14_RUNNING_LEARNING_PARENT_IDLE_CHANGED")
+        return
+
+    # A missing base cannot be provisioned under FD4. Join PHP completely
+    # before creating P2a. Drop both descriptors before closing that base.
+    closing = None
+    try:
+        claim = joined("prepare", None, "claimed")
+        with native_prepare_running_learning_bootstrap_fd9(operation, claim=claim) as queue:
+            try:
+                yield joined("launch", queue, "launched")
+            finally:
+                if abortable():
+                    closing = joined("abort", queue, "closing")
+    finally:
+        if closing is not None:
+            native_close_running_learning_bootstrap_fd9(operation, claim=closing)
+            joined("abort", None, "restored")
+        elif abortable():
+            state = current()["running_predecessor"].get("bootstrap", {}).get("state")
+            if state in (None, "claimed", "provisioning", "cancelled", "closed"):
+                joined("abort", None, "restored")
 
 
 def native_run_running_bound_apply_fd9(operation: str, raw_pipe: bytes, *,

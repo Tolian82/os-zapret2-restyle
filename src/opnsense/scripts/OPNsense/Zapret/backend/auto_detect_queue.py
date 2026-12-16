@@ -113,7 +113,10 @@ class DurableInbox:
         _stat_regular(self.inbox, self.uid, writer_gid=self.writer_gid)
 
     @contextmanager
-    def exclusive(self, *, existing_only: bool = False):
+    def exclusive(self, *, existing_only: bool = False, fresh_only: bool = False):
+        if (type(fresh_only) is not bool or type(existing_only) is not bool or
+                (fresh_only and existing_only)):
+            raise QueueSafetyError("invalid_original_queue_open_scope")
         self._verify()
         # A new FreeBSD file inherits the parent directory group (nobody).
         # The ONE original P2a queue lock is instead root:root 0600.
@@ -127,6 +130,8 @@ class DurableInbox:
                              os.O_RDWR | os.O_NOFOLLOW, 0o600)
                 fresh = True
             except FileExistsError:
+                if fresh_only:
+                    raise QueueSafetyError("fresh_original_queue_lock_exists") from None
                 fd = os.open(self.lock, os.O_RDWR | os.O_NOFOLLOW)
         try:
             if fresh:

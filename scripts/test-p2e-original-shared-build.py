@@ -2624,7 +2624,622 @@ orchestrator_build_release "$1" "$2" "$3" "$4" "$5" "$6" shared-candidate "$7"
             finally:
                 os.close(config_fd)
 
-    def test_tz6v4_sealed_full_n_pretraffic_is_one_original_epoch(self):
+    def _learning_fixture_ownership(self):
+        """Keep real root checks on privileged runners. Model uid/gid only elsewhere."""
+        if os.geteuid() == 0:
+            return
+        from contextlib import ExitStack
+        user = os.geteuid()
+        owners = {}
+        original_stat, original_lstat, original_fstat = os.stat, os.lstat, os.fstat
+        def observed(st):
+            if st.st_uid != user:
+                return st
+            fields = list(st)
+            fields[4:6] = owners.get((st.st_dev, st.st_ino), (0, 0))
+            # Preserve the physical nanosecond timestamps and every
+            # non-ownership field used for the real inode comparisons.
+            return os.stat_result(tuple(fields), st.__reduce__()[1][1])
+        def chown(path, uid, gid, **kw):
+            st = original_fstat(path) if isinstance(path,int) else original_stat(path,**kw)
+            self.assertEqual(st.st_uid, user)
+            previous = observed(st)
+            owners[st.st_dev, st.st_ino] = (previous.st_uid if uid == -1 else uid,
+                                            previous.st_gid if gid == -1 else gid)
+        context = ExitStack()
+        self.addCleanup(context.close)
+        for name, original in (("stat",original_stat), ("lstat",original_lstat), ("fstat",original_fstat)):
+            context.enter_context(patch.object(os, name, lambda *args, _read=original, **kw:
+                observed(_read(*args, **kw))))
+        for name in ("chown","fchown"):
+            context.enter_context(patch.object(os, name, chown))
+        context.enter_context(patch.object(os, "geteuid", lambda:0))
+        print("S14_LEARNING_OWNERSHIP=MODELED_UID_GID_ONLY",flush=True)
+
+    def test_s14_running_learning_bootstrap_absent(self):
+        self.test_s14_running_learning_d16_inherited_seed_and_cleanup(bootstrap="absent")
+
+    def test_s14_running_learning_bootstrap_empty(self):
+        self.test_s14_running_learning_d16_inherited_seed_and_cleanup(bootstrap="empty")
+
+    def test_s14_running_learning_bootstrap_ready_close(self):
+        self.test_s14_running_learning_d16_inherited_seed_and_cleanup(bootstrap="absent", ready_only=True)
+
+    def test_s14_running_learning_bootstrap_dirty_base_refused(self):
+        self.test_s14_running_learning_d16_inherited_seed_and_cleanup(bootstrap="absent", dirty_after_seed=True)
+
+    def test_s14_running_learning_d16_unknown_launch(self):
+        self.test_s14_running_learning_d16_inherited_seed_and_cleanup(fault="unknown")
+
+    def test_s14_running_learning_d16_dirty_live(self):
+        self.test_s14_running_learning_d16_inherited_seed_and_cleanup(fault="dirty")
+
+    def test_s14_running_learning_d16_refused_launch(self):
+        self.test_s14_running_learning_d16_inherited_seed_and_cleanup(fault="refused")
+
+    def test_s14_running_learning_d16_inherited_seed_and_cleanup(self, *, bootstrap=None,
+            ready_only=False, dirty_after_seed=False, fault=None):
+        """Real builder, seals, WAL, flock, N-files/seed and cleanup, native readers modeled."""
+        from contextlib import ExitStack
+        from dataclasses import replace
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        import pwd
+        import neutral_schema3_previous_physical as phys
+        import neutral_schema3_quiescent_preimage as cold
+        import neutral_shared_apply_source_gate as gate
+        import shared_apply_operation as journal
+        import shared_apply_seal as seal_module
+        import voice_ipfw_adapter as ipfw
+        from auto_detect_learning_gc import observe_completed_learning_history
+        from auto_detect_fd import FDState
+        from auto_detect_queue import QueueSafetyError
+
+        prior = OriginalSharedGeneration("runTest")
+        prior.setUp()
+        self.addCleanup(prior.doCleanups)
+        strategy = "--filter-tcp=443\n<HOSTLIST:youtube>\n--lua-desync=fake\n--new\n--filter-tcp=443\n<HOSTLIST:user>\n--lua-desync=fake"
+        for fixture, mode in ((prior,"list"),(self,"auto")):
+            fixture.build(strategy, mode=mode, voice_on=True, rule_max="19099")
+            (fixture.work / "plan.json").write_text(json.dumps({
+                "result":"prepared", "page":"strategies", "candidate":{"general":{"enabled":"1"}},
+                "changed_fields":[], "dependencies":"a"*64}))
+        base, candidate = "a"*64, "d"*64
+        self._learning_fixture_ownership()
+        producer_parent = self.root / "producer-parent"
+        producer_parent.mkdir(mode=0o711)
+        producer_root = producer_parent / "producer"
+        epoch_root = self.root / "epochs"
+        engine = pwd.getpwnam("nobody")
+        if bootstrap is None:
+            producer_storage._prepare(producer_root, uid=0, engine_gid=engine.pw_gid)
+        elif bootstrap == "empty":
+            producer_root.mkdir(mode=0o710)
+            os.chown(producer_root,0,engine.pw_gid)
+        queue = DurableInbox(producer_root, owner_uid=0, writer_gid=engine.pw_gid)
+        receipts = EpochReceipts(epoch_root, owner_uid=0, writer_gid=engine.pw_gid)
+        real = journal.SharedApplyOperation(self.root / "wal", owner=0)
+        op, old = self.work.name, prior.work.name
+        work_paths = {op:self.work, old:prior.work}
+        class WorkRoots:
+            def __truediv__(self, generation):
+                return work_paths[generation]
+        work_roots = WorkRoots()
+        active = self.root / "runtime-v2"
+        backup = active.with_name("runtime-v2-backups") / (active.name + "-" + op)
+        with ExitStack() as stack:
+            for module in (origin, producer_storage, post_drop):
+                stack.enter_context(patch.object(module,"RAW_PATH",producer_root / "inbox.txt"))
+                stack.enter_context(patch.object(module,"DEBUG_PATH",producer_root / "debug.log"))
+            stack.enter_context(patch.object(producer_storage,"ROOT",producer_root))
+            stack.enter_context(patch.object(post_drop,"ROOT",producer_root))
+            origin.promote_learning_release(self.work, candidate)
+            for fixture in (prior,self):
+                create_seal(fixture.work, owner=0)
+            old_sha = seal_module.verify_seal(prior.work, owner=0)["sha256"]["release"]
+            seal = seal_module.verify_seal(self.work, owner=0)
+            shutil.copytree(self.release, active)
+            backup.parent.mkdir()
+            shutil.copytree(prior.release, backup)
+            stack.enter_context(patch.object(seal_module,"WORK",work_roots))
+            stack.enter_context(patch.object(phys,"WORK",work_roots))
+            stack.enter_context(patch.object(phys,"COMMON_ACTIVE",active))
+            stack.enter_context(patch("voice_live_inspect.COMMON_ACTIVE",active))
+            stack.enter_context(patch.object(cold,"PRODUCER_ROOT",producer_root))
+            stack.enter_context(patch.object(cold,"EPOCH_ROOT",epoch_root))
+            stack.enter_context(patch.object(journal,"SharedApplyOperation",return_value=real))
+            stack.enter_context(patch.object(phys,"SharedApplyOperation",return_value=real))
+            stack.enter_context(patch.object(phys,"require_lifecycle_lock"))
+            stack.enter_context(patch("voice_ipfw_adapter.require_lifecycle_lock"))
+            stack.enter_context(patch("auto_detect_original_lock_handoff.assert_inherited_config_fd"))
+            stack.enter_context(patch("neutral_root_stage.verify_original_operation_pins"))
+            stack.enter_context(patch("neutral_root_stage._verify_original_pinned_root",side_effect=lambda *,detail,**kw:
+                json.dumps({"schema":2 if detail["id"]==op else 1,"generation":detail["id"],
+                "service":{"enabled":True,"target_mode":"auto" if detail["id"]==op else "list"}}).encode()))
+            stack.enter_context(patch("neutral_schema3_saved_wan_preimage._native_wan_locked",return_value="lo0"))
+            stack.enter_context(patch.object(phys,"_run",return_value="1\n"))
+            stack.enter_context(patch.object(gate,"_s10_native_bound_engine_readback",return_value={"engine_sha256":"e"*64}))
+            stack.enter_context(patch.object(cold,"_zero_processes"))
+            old_manifest = ipfw.shared_release_manifest(prior.release)
+            adapter = Mock(rule_base=19000,rule_max=19099)
+            adapter.list_rules.return_value = old_manifest["rules"]
+            adapter.get_table.side_effect = lambda name:old_manifest["tables"].get(name)
+            stack.enter_context(patch.object(ipfw,"FreeBSDIPFWAdapter",return_value=adapter))
+            stack.enter_context(patch.object(sys,"platform","freebsd15"))
+            def original_queue(names=()):
+                post_drop._check_layout(producer_root,0,0,engine.pw_gid,names)
+                return DurableInbox(producer_root,owner_uid=0,writer_gid=engine.pw_gid),receipts
+            stack.enter_context(patch.object(post_drop,"_original_epoch_queue",side_effect=original_queue))
+            if bootstrap is None:
+                stack.enter_context(queue.exclusive())
+                held = queue.locked_fd
+                # The production interface is exact inherited FD3. Save/restore
+                # any unrelated test-runner FD3 rather than acquiring another lock.
+                if held != 3:
+                    try:
+                        saved_fd = os.dup(3)
+                    except OSError:
+                        saved_fd = None
+                    os.dup2(held,3)
+                    def restore_fd3():
+                        if saved_fd is None:
+                            os.close(3)
+                        else:
+                            os.dup2(saved_fd,3)
+                            os.close(saved_fd)
+                    stack.callback(restore_fd3)
+                layout = phys._learning_producer_layout(producer_root,3)
+                rows = cold._verify_idle_producer(queue,receipts)
+                history = observe_completed_learning_history(receipts,queue,exclude=(op,old))
+            else:
+                layout = phys._learning_producer_layout(producer_root,None)
+                self.assertEqual(layout[0],bootstrap)
+                rows = None
+                history = observe_completed_learning_history(receipts,None,exclude=(op,old))
+            record = {"schema":1,"phase":"prepared",
+                "detail":{"id":op,"page":"strategies","base":base,"candidate":candidate,"changed_fields":["hostlist.mode"]},
+                "previous":{"id":old,"page":"strategies","base":"b"*64,"candidate":base,"changed_fields":[]},
+                "manifest":{"schema":2,"generation":op,"candidate_sha256":candidate,"root_sha256":"4"*64,
+                    "seal_sha256":hashlib.sha256((self.work/"bundle-seal.json").read_bytes()).hexdigest()},
+                "previous_manifest":{"schema":1,"generation":old,"candidate_sha256":base,"root_sha256":"8"*64,
+                    "seal_sha256":hashlib.sha256((prior.work/"bundle-seal.json").read_bytes()).hexdigest()}}
+            token = phys.PriorRunningToken(5432,"child",6543,"monitor","6"*64)
+            proof = phys.LockedRunningLearningPreimage(phys.LockedRunningPredecessor(op,old,"8"*64,base,
+                old_sha,token,None,executable_identity=(1,2,3,4,5,6,7,8,9,"e"*64)),
+                phys.DetachedLearningProducerPreimage(layout,rows))
+            marker = journal._running_learning_prepared_pin(record,proof,history)
+            record = {**record,"phase":"activating","running_predecessor":{**marker,"state":"running-learning-activating"}}
+            real._persist_record(record)
+            witness = journal._config_observation_witness(record["detail"],seal["sha256"]["plan.json"],base)
+            def launch_and_stop(seeded):
+                # Real one-shot claims, builder, WAL, queue, seed and rollback
+                # pins. Replace only FreeBSD process readers and shell transport.
+                fds = dict(config_fd=4, queue_fd=3)
+                current = phys.CandidateEngineOnlyToken(2468, "Wed Dec 16 01:02:03 2026", "6"*64)
+                exe = (1,2,3,4,5,6,7,8,9,"e"*64)
+                def claim(action):
+                    return gate.native_claim_running_learning_d16_shell_locked(
+                        op, witness, action, **fds)
+                def live():
+                    return phys.attest_running_learning_install_locked(real.read(),
+                        witness=witness, stage="d16-live", **fds)
+                def run(command, **kw):
+                    self.assertEqual(command[-5], "shared-apply-running-learning-d16")
+                    self.assertEqual(command[-3:], (op, witness, "--inherited-queue"))
+                    self.assertEqual(kw["pass_fds"], (9,4,3))
+                    action = command[-4]
+                    value = claim(action)
+                    with self.assertRaises((ValueError,RuntimeError)):
+                        claim(action)
+                    if action == "launch":
+                        self.assertTrue(value.startswith(candidate+":p2k8i3:"+op+":2:"))
+                        if fault == "unknown":
+                            raise OSError("join unavailable after claim")
+                        if fault == "refused":
+                            return SimpleNamespace(returncode=70,stdout=b"")
+                        # Upstream may chown its original open hostlist.
+                        # Final root ownership can change ctime, never mtime.
+                        path = producer_root / next(item.name for item in producer_root.iterdir()
+                            if item.name not in ("inbox.txt","debug.log","pending","worker.lock"))
+                        mode = path.stat().st_mode & 0o777
+                        os.chmod(path, mode)
+                        return SimpleNamespace(returncode=0, stdout=b"running-learning-d16=launched\n")
+                    self.assertEqual(action,"stop")
+                    self.assertEqual(value,"2468:"+current.started)
+                    return SimpleNamespace(returncode=0, stdout=b"running-learning-d16=stopped\n")
+                with patch.object(cold,"_run_bound_restore_joined", side_effect=run) as runner, \
+                        patch.object(phys,"_running_native_engine_only",return_value=current) as process, \
+                        patch.object(phys,"_running_executable_identity",return_value=exe):
+                    old_seed = (epoch_root/op/"pretraffic.json").read_bytes()
+                    with self.assertRaises((ValueError, RuntimeError)):
+                        gate.native_launch_running_learning_d16_fd9(op,"0"*64,seeded=seeded,**fds)
+                    runner.assert_not_called()
+                    if fault in ("unknown","refused"):
+                        with self.assertRaises((OSError,gate.OriginalSourceGateRefused)):
+                            gate.native_launch_running_learning_d16_fd9(op,witness,seeded=seeded,**fds)
+                        marker = real.read()["running_predecessor"]["d16"]
+                        self.assertEqual(marker["state"], "launching" if fault=="unknown" else "drained")
+                        with self.assertRaises(gate.OriginalSourceGateRefused):
+                            claim("launch")
+                        runner.assert_called_once()
+                        self.assertEqual((epoch_root/op/"pretraffic.json").read_bytes(),old_seed)
+                        return
+                    outcome = gate.native_launch_running_learning_d16_fd9(op,witness,seeded=seeded,**fds)
+                    self.assertEqual(real.read(),outcome)
+                    self.assertEqual(outcome["running_predecessor"]["d16"]["state"],"launched")
+                    with self.assertRaises((ValueError,RuntimeError)):
+                        gate.native_launch_running_learning_d16_fd9(op,witness,seeded=seeded,**fds)
+                    with self.assertRaises((ValueError,RuntimeError)):
+                        gate.native_discard_running_learning_d16_fd9(op,witness,**fds)
+                    for changed in (replace(current,pid=2470),replace(current,started="replaced"),
+                                    replace(current,argv_sha256="b"*64)):
+                        process.return_value=changed
+                        with self.assertRaises((ValueError,RuntimeError)):
+                            gate.native_stop_running_learning_d16_fd9(op,witness,**fds)
+                        self.assertEqual(real.read(),outcome)
+                    process.return_value=current
+                    self.assertEqual(live()[0][0],current)
+                    runner.assert_called_once()
+                    if fault == "dirty":
+                        (producer_root/"inbox.txt").write_bytes(b"keep")
+                        with self.assertRaises((ValueError,RuntimeError)):
+                            gate.native_stop_running_learning_d16_fd9(op,witness,**fds)
+                        self.assertEqual(real.read(),outcome)
+                        self.assertEqual((producer_root/"inbox.txt").read_bytes(),b"keep")
+                        runner.assert_called_once()
+                        return
+                    drained = gate.native_stop_running_learning_d16_fd9(op,witness,**fds)
+                    self.assertEqual(drained["running_predecessor"]["d16"]["state"],"drained")
+                    self.assertEqual(real.read(),drained)
+                    with self.assertRaises((ValueError,RuntimeError)):
+                        claim("launch")
+                    with self.assertRaises((ValueError,RuntimeError)):
+                        claim("stop")
+                    self.assertEqual(runner.call_count,2)
+                    self.assertEqual((epoch_root/op/"pretraffic.json").read_bytes(),old_seed)
+                    return drained
+
+            if bootstrap is not None:
+                # Actual Config bytes and flock in a temporary fixture. Only
+                # its native /conf pathname and FD9 owner are modeled.
+                import fcntl
+                from contextlib import contextmanager
+                config_path = self.root / "config.xml"
+                raw_config = (prior.work / "candidate.xml").read_bytes()
+                config_path.write_bytes(raw_config)
+                config_path.chmod(0o600)
+                stack.enter_context(patch("auto_detect_original_lock_handoff.CONFIG_PATH",config_path))
+                stack.enter_context(patch.object(owner,"WORK",work_roots))
+                @contextmanager
+                def locked_config(number=4):
+                    fd = os.open(config_path,os.O_RDWR)
+                    if fd != number:
+                        os.dup2(fd,number)
+                        os.close(fd)
+                    fcntl.flock(number,fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    try:
+                        yield
+                    finally:
+                        os.close(number)
+                def prepare(claim):
+                    return gate.native_prepare_running_learning_bootstrap_fd9(op,claim=claim)
+                with locked_config():
+                    claim = gate.native_claim_running_learning_bootstrap_fd9(op,witness,config_fd=4)
+                    self.assertEqual(claim["running_predecessor"]["bootstrap"]["state"],"claimed")
+                    self.assertEqual(claim["running_predecessor"]["bootstrap"]["config_raw_sha256"],hashlib.sha256(raw_config).hexdigest())
+                    self.assertEqual(phys._learning_producer_layout(producer_root,None),layout)
+                    with self.assertRaises(gate.OriginalSourceGateRefused):
+                        gate.native_claim_running_learning_bootstrap_fd9(op,witness,config_fd=4)
+                    with self.assertRaisesRegex(gate.OriginalSourceGateRefused,"DESCRIPTOR_BUSY"):
+                        with prepare(claim):
+                            self.fail("P2a under FD4")
+                # Closed FD4 in THIS process is not enough: another open
+                # description still holding Config must veto fresh P2a.
+                with locked_config(5):
+                    with self.assertRaisesRegex(gate.OriginalSourceGateRefused,"CONFIG_BUSY"):
+                        with prepare(claim):
+                            self.fail("P2a under foreign Config OFD")
+                self.assertEqual(real.read(),claim)
+                self.assertEqual(phys._learning_producer_layout(producer_root,None),layout)
+                config_path.write_bytes(raw_config+b"\n")
+                with self.assertRaisesRegex(gate.OriginalSourceGateRefused,"CONFIG_CHANGED"):
+                    with prepare(claim):
+                        self.fail("changed Config accepted")
+                config_path.write_bytes(raw_config)
+                # Lost write-claim reply must retain provisioning without
+                # creating a root, and cannot be replayed automatically.
+                persist = real._persist_record
+                def lost_provision(image):
+                    result = persist(image)
+                    if image["running_predecessor"].get("bootstrap",{}).get("state")=="provisioning":
+                        raise OSError("lost durable provisioning reply")
+                    return result
+                with patch.object(real,"_persist_record",side_effect=lost_provision):
+                    with self.assertRaises(OSError):
+                        with prepare(claim):
+                            self.fail("unexpected provision")
+                self.assertEqual(real.read()["running_predecessor"]["bootstrap"]["state"],"provisioning")
+                self.assertEqual(phys._learning_producer_layout(producer_root,None),layout)
+                with self.assertRaises(gate.OriginalSourceGateRefused):
+                    with prepare(claim):
+                        self.fail("replayed lost provision")
+                # Prove pristine cancellation, and that even this terminal
+                # bootstrap substate cannot be reused as a fresh claim.
+                with locked_config():
+                    cancelled = gate.native_cancel_running_learning_bootstrap_fd9(op,witness,config_fd=4)
+                    self.assertEqual(cancelled["running_predecessor"]["bootstrap"]["state"],"cancelled")
+                    self.assertEqual(phys._learning_producer_layout(producer_root,None),layout)
+                    self.assertEqual(phys.native_guard_running_learning_install_shell_locked(
+                        op,witness,"restore",config_fd=4),candidate)
+                    with self.assertRaises(gate.OriginalSourceGateRefused):
+                        gate.native_claim_running_learning_bootstrap_fd9(op,witness,config_fd=4)
+                with self.assertRaises(gate.OriginalSourceGateRefused):
+                    with prepare(claim):
+                        self.fail("cancelled bootstrap replay")
+                # Fixture-only reset: production does not reset a claim.
+                persist(claim)
+                with prepare(claim) as prepared:
+                    self.assertEqual(prepared.locked_fd,3)
+                    ready = real.read()
+                    self.assertEqual(ready["running_predecessor"]["bootstrap"]["state"],"ready")
+                    self.assertEqual(ready["running_predecessor"]["producer"],record["running_predecessor"]["producer"])
+                    self.assertEqual(set(os.listdir(producer_root)),{"pending","worker.lock","inbox.txt","debug.log"})
+                    self.assertEqual(cold._verify_idle_producer(prepared,receipts),tuple(tuple(row) for row in ready["running_predecessor"]["bootstrap"]["producer"]["rows"]))
+                    if bootstrap=="empty":
+                        self.assertEqual(phys._learning_producer_layout(producer_root,3)[1][:5],layout[1][:5])
+                    with self.assertRaises(QueueSafetyError):
+                        with queue.exclusive(existing_only=True):
+                            self.fail("second P2a acquired")
+                    def observe():
+                        return phys.attest_running_learning_install_locked(ready,config_fd=4,witness=witness,stage="bootstrap-ready",queue_fd=3)
+                    with locked_config():
+                        observed = observe()
+                        with self.assertRaises(phys.PreviousPhysicalRefused):
+                            phys.attest_running_learning_install_locked(ready,config_fd=4,witness=witness,stage="prelaunch",queue_fd=3)
+                        config_path.write_bytes(raw_config+b"\n")
+                        with self.assertRaises(phys.PreviousPhysicalRefused):
+                            observe()
+                        config_path.write_bytes(raw_config)
+                        self.assertEqual(observe(),observed)
+                        with self.assertRaises(gate.OriginalSourceGateRefused):
+                            gate.native_cancel_running_learning_bootstrap_fd9(op,witness,config_fd=4)
+                        seed_args = dict(config_fd=4,queue_fd=3)
+                        if not ready_only:
+                            original_rows = ready["running_predecessor"]["bootstrap"]["producer"]["rows"]
+                            seeded = gate.native_prepare_running_learning_d16_fd9(op,witness,**seed_args)
+                            self.assertEqual(seeded["running_predecessor"]["bootstrap"],ready["running_predecessor"]["bootstrap"])
+                            self.assertEqual(seeded["running_predecessor"]["producer"],record["running_predecessor"]["producer"])
+                            seed_data = json.loads((epoch_root/op/"pretraffic.json").read_bytes())
+                            self.assertEqual([(x["device"],x["inode"]) for x in seed_data["files"][:2]],[tuple(x[:2]) for x in original_rows])
+                            with self.assertRaises(gate.OriginalSourceGateRefused):
+                                gate.native_prepare_running_learning_d16_fd9(op,witness,**seed_args)
+                            with self.assertRaises(phys.PreviousPhysicalRefused):
+                                phys.attest_running_learning_install_locked(seeded,witness=witness,stage="prelaunch",**seed_args)
+                            # A syntactically valid changed ready base cannot
+                            # authorize a cleanup of the seed created on this base.
+                            changed = json.loads(json.dumps(seeded))
+                            changed["running_predecessor"]["bootstrap"]["producer"]["rows"][0][1] = max(row[1] for row in original_rows) + 1000000
+                            persist(changed)
+                            with self.assertRaises((ValueError,RuntimeError)):
+                                gate.native_discard_running_learning_d16_fd9(op,witness,**seed_args)
+                            self.assertTrue((epoch_root/op/"pretraffic.json").exists())
+                            self.assertEqual(real.read(),changed)
+                            persist(seeded)  # independently qualified fixture only
+                            if bootstrap == "empty":
+                                launch_and_stop(seeded)
+                            with patch("auto_detect_fd._probe_attested_original_inode",return_value=FDState.DRAINED):
+                                cleaned = gate.native_discard_running_learning_d16_fd9(op,witness,**seed_args)
+                            self.assertEqual(cleaned["running_predecessor"]["d16"]["state"],"cleaned")
+                            self.assertFalse(epoch_root.exists())
+                            self.assertEqual(cold._verify_idle_producer(prepared,receipts),tuple(tuple(row) for row in original_rows))
+                            with self.assertRaises(phys.PreviousPhysicalRefused):
+                                phys.attest_running_learning_install_locked(cleaned,witness=witness,stage="prelaunch",**seed_args)
+                            def observe_cleaned():
+                                return phys.attest_running_learning_install_locked(cleaned,witness=witness,stage="d16-cleaned",**seed_args)
+                            observe_cleaned()
+                            if dirty_after_seed:
+                                (producer_root/"inbox.txt").write_bytes(b"not empty")
+                                with self.assertRaises((ValueError,RuntimeError)):
+                                    observe_cleaned()
+                                with self.assertRaises((ValueError,RuntimeError)):
+                                    gate.native_claim_running_learning_bootstrap_close_fd9(op,witness,**seed_args)
+                                self.assertEqual((producer_root/"inbox.txt").read_bytes(),b"not empty")
+                                self.assertEqual(real.read(),cleaned)
+                                return
+                        closing = gate.native_claim_running_learning_bootstrap_close_fd9(op,witness,**seed_args)
+                        self.assertEqual(closing["running_predecessor"]["bootstrap"]["state"],"closing")
+                        with self.assertRaises(gate.OriginalSourceGateRefused):
+                            gate.native_claim_running_learning_bootstrap_close_fd9(op,witness,**seed_args)
+                        with self.assertRaises(gate.OriginalSourceGateRefused):
+                            gate.native_close_running_learning_bootstrap_fd9(op,claim=closing)
+                        self.assertTrue((producer_root/"worker.lock").exists())
+                    with self.assertRaises(gate.OriginalSourceGateRefused):
+                        gate.native_close_running_learning_bootstrap_fd9(op,claim=closing)
+                    retained = fcntl.fcntl(3,fcntl.F_DUPFD_CLOEXEC,10)
+                with self.assertRaises(gate.OriginalSourceGateRefused):
+                    with prepare(claim):
+                        self.fail("duplicate bootstrap")
+                try:
+                    with self.assertRaises(QueueSafetyError):
+                        with queue.exclusive(existing_only=True):
+                            self.fail("retained P2a OFD allowed a second lock")
+                    with patch("auto_detect_fd._probe_attested_original_inode",side_effect=lambda path,*a,**kw:
+                            FDState.BUSY if path.name=="worker.lock" else FDState.DRAINED):
+                        with self.assertRaisesRegex(gate.OriginalSourceGateRefused,"CLOSE_FD_BUSY"):
+                            gate.native_close_running_learning_bootstrap_fd9(op,claim=closing)
+                    self.assertEqual(real.read(),closing)
+                    self.assertTrue((producer_root/"worker.lock").exists())
+                finally:
+                    os.close(retained)
+                config_path.write_bytes(raw_config+b"\n")
+                with self.assertRaisesRegex(gate.OriginalSourceGateRefused,"CONFIG_CHANGED"):
+                    gate.native_close_running_learning_bootstrap_fd9(op,claim=closing)
+                config_path.write_bytes(raw_config)
+                self.assertEqual(real.read(),closing)
+                # A lost durable erasing reply cannot replay even if all
+                # original fresh files are still present. Reset only this
+                # independent fixture to test the genuine positive path.
+                def lost_erase(image):
+                    result = persist(image)
+                    if image["running_predecessor"].get("bootstrap",{}).get("state")=="erasing":
+                        raise OSError("lost durable base erase reply")
+                    return result
+                with patch("auto_detect_fd._probe_attested_original_inode",return_value=FDState.DRAINED):
+                    with patch.object(real,"_persist_record",side_effect=lost_erase):
+                        with self.assertRaises(OSError):
+                            gate.native_close_running_learning_bootstrap_fd9(op,claim=closing)
+                    self.assertEqual(real.read()["running_predecessor"]["bootstrap"]["state"],"erasing")
+                    self.assertEqual(set(os.listdir(producer_root)),{"pending","worker.lock","inbox.txt","debug.log"})
+                    with self.assertRaises(gate.OriginalSourceGateRefused):
+                        gate.native_close_running_learning_bootstrap_fd9(op,claim=closing)
+                persist(closing)  # independently qualified test fixture only
+                with patch("auto_detect_fd._probe_attested_original_inode",side_effect=lambda *a,**kw:
+                        FDState.DRAINED if kw["attest_owner"]() else FDState.UNKNOWN) as census:
+                    closed = gate.native_close_running_learning_bootstrap_fd9(op,claim=closing)
+                    self.assertEqual({call.args[0].name for call in census.call_args_list},
+                                     {"inbox.txt","debug.log","worker.lock"})
+                self.assertEqual(closed["running_predecessor"]["bootstrap"]["state"],"closed")
+                self.assertEqual(real.read(),closed)
+                if bootstrap=="empty":
+                    self.assertEqual(producer_root.lstat().st_ino,layout[1][1])
+                    self.assertEqual(list(producer_root.iterdir()),[])
+                else:
+                    self.assertFalse(producer_root.exists())
+                self.assertFalse(epoch_root.exists())
+                with self.assertRaises(gate.OriginalSourceGateRefused):
+                    gate.native_close_running_learning_bootstrap_fd9(op,claim=closing)
+                # Actual D15 original restore coordinator, with only the native
+                # shell/PID transport modeled, selects the old sealed owner.
+                restored_token = replace(token,pid=5433,started="new-child",monitor_pid=6544,monitor_started="new-monitor")
+                stack.enter_context(patch.object(phys,"_running_native",return_value=restored_token))
+                stack.enter_context(patch.object(phys,"_running_executable_identity",return_value=(1,2,3,4,5,6,7,8,9,"e"*64)))
+                def restore_shell(command,**kw):
+                    self.assertEqual(phys.native_guard_running_learning_install_shell_locked(op,witness,"restore",config_fd=4),candidate)
+                    shutil.rmtree(active)
+                    backup.rename(active)
+                    return SimpleNamespace(returncode=0,stdout=b"running-learning-d15=restored\n")
+                stack.enter_context(patch.object(cold,"_run_bound_restore_joined",side_effect=restore_shell))
+                with locked_config():
+                    restored = gate.native_restore_running_learning_install_fd9(op,witness,config_fd=4)
+                self.assertEqual(restored["phase"],"restored")
+                self.assertNotIn("running_predecessor",restored)
+                self.assertEqual(journal.committed_owner(restored)["id"],old)
+                self.assertEqual(real.read(),restored)
+                return
+            args = dict(config_fd=4,queue_fd=3)
+            def seed():
+                return gate.native_prepare_running_learning_d16_fd9(op,witness,**args)
+            def cleanup():
+                return gate.native_discard_running_learning_d16_fd9(op,witness,**args)
+            def physical(stage, image=None):
+                return phys.attest_running_learning_install_locked(real.read() if image is None else image,
+                    witness=witness,stage=stage,**args)
+            original_persist = real._persist_record
+            def lost_claim(image):
+                written = original_persist(image)
+                if image["running_predecessor"].get("d16",{}).get("state")=="claimed":
+                    raise OSError("lost durable D16 claim reply")
+                return written
+            with patch.object(real,"_persist_record",side_effect=lost_claim):
+                with self.assertRaises(OSError):
+                    seed()
+            self.assertEqual(real.read()["running_predecessor"]["d16"],{"state":"claimed"})
+            self.assertEqual(set(os.listdir(producer_root)),{"pending","worker.lock","inbox.txt","debug.log"})
+            self.assertFalse(epoch_root.exists())
+            with self.assertRaises(gate.OriginalSourceGateRefused):
+                seed()
+            with self.assertRaises(phys.PreviousPhysicalRefused):
+                physical("prelaunch")
+            # Fixture-only reset: production never replays an uncertain claim.
+            original_persist(record)
+            seeded = seed()
+            self.assertEqual(real.read(),seeded)
+            d16 = seeded["running_predecessor"]["d16"]
+            self.assertEqual(d16["state"],"seeded")
+            seed_value = json.loads((epoch_root/op/"pretraffic.json").read_bytes())
+            self.assertEqual(len(seed_value["files"]),4)
+            self.assertEqual(hashlib.sha256((epoch_root/op/"pretraffic.json").read_bytes()).hexdigest(),d16["seed_sha256"])
+            self.assertFalse((epoch_root/op/"epoch.json").exists())
+            self.assertEqual([(x["device"],x["inode"]) for x in seed_value["files"][:2]],[x[:2] for x in rows])
+            with self.assertRaises(gate.OriginalSourceGateRefused):
+                seed()
+            with self.assertRaises(phys.PreviousPhysicalRefused):
+                physical("prelaunch")
+            with self.assertRaises(QueueSafetyError):
+                with original_queue(physical("d16-seeded")[1].producer.learning_names)[0].exclusive(existing_only=True):
+                    self.fail("second P2a lock acquired")
+            if fault:
+                launch_and_stop(seeded)
+                if fault == "refused":
+                    with patch("auto_detect_fd._probe_attested_original_inode",return_value=FDState.DRAINED):
+                        self.assertEqual(cleanup()["running_predecessor"]["d16"]["state"],"cleaned")
+                    self.assertFalse(epoch_root.exists())
+                else:
+                    saved = real.read()
+                    with self.assertRaises(gate.OriginalSourceGateRefused):
+                        cleanup()
+                    self.assertEqual(real.read(), saved)
+                    self.assertTrue((epoch_root/op/"pretraffic.json").exists())
+                return
+            # A syntactically valid but unrelated seed pin cannot bless the
+            # existing physical seed or authorize any deletion.
+            for key in ("seed_sha256", "producer_sha256", "base_sha256",
+                        "seed_layout_sha256", "seed_history_sha256"):
+                wrong = {**seeded,"running_predecessor":{**seeded["running_predecessor"],
+                    "d16":{**d16,key:"0"*64}}}
+                original_persist(wrong)
+                with self.assertRaises((ValueError,RuntimeError)):
+                    cleanup()
+                self.assertEqual(real.read(),wrong)
+                self.assertTrue((epoch_root/op/"pretraffic.json").exists())
+            original_persist(seeded)
+            # BUSY/UNKNOWN census is never accepted. No file may be removed.
+            with patch("auto_detect_fd._probe_attested_original_inode",return_value=FDState.BUSY):
+                with self.assertRaises(post_drop.PostDropRefused):
+                    cleanup()
+            self.assertEqual(real.read()["running_predecessor"]["d16"]["state"],"cleaning")
+            self.assertTrue((epoch_root/op/"pretraffic.json").exists())
+            with self.assertRaises(gate.OriginalSourceGateRefused):
+                cleanup()
+            # Fixture-only reset to exercise the independently qualified
+            # successful cleanup, with real inode removal and directory fsync.
+            original_persist(seeded)
+            with patch("auto_detect_fd._probe_attested_original_inode",side_effect=lambda *a,**kw:
+                       FDState.DRAINED if kw["attest_owner"]() else FDState.UNKNOWN) as census:
+                cleaned = cleanup()
+            self.assertEqual(census.call_count,4)
+            self.assertEqual(cleaned["running_predecessor"]["d16"]["state"],"cleaned")
+            self.assertFalse(epoch_root.exists())
+            self.assertEqual(cold._verify_idle_producer(queue,receipts),rows)
+            self.assertEqual(set(os.listdir(producer_root)),{"pending","worker.lock","inbox.txt","debug.log"})
+            physical("prelaunch")
+            # Existing D15 restore consumes only the exact cleaned marker.
+            restored_token = replace(token,pid=5433,started="new-child",monitor_pid=6544,monitor_started="new-monitor")
+            stack.enter_context(patch.object(phys,"_running_native",return_value=restored_token))
+            stack.enter_context(patch.object(phys,"_running_executable_identity",return_value=(1,2,3,4,5,6,7,8,9,"e"*64)))
+            def restore_shell(command,**kw):
+                self.assertEqual(phys.native_guard_running_learning_install_shell_locked(op,witness,"restore",**args),candidate)
+                shutil.rmtree(active)
+                backup.rename(active)
+                return SimpleNamespace(returncode=0,stdout=b"running-learning-d15=restored\n")
+            stack.enter_context(patch.object(cold,"_run_bound_restore_joined",side_effect=restore_shell))
+            stack.enter_context(patch.object(gate,"_fsync_running_learning_config"))
+            restored = gate.native_restore_running_learning_install_fd9(op,witness,**args)
+            self.assertEqual(restored["phase"],"restored")
+            self.assertNotIn("running_predecessor",restored)
+            self.assertEqual(journal.committed_owner(restored)["id"],old)
+            self.assertEqual(real.read(),restored)
+            self.assertTrue(all(call[0] in ("list_rules","get_table") for call in adapter.method_calls))
+
+    def test_s14_running_learning_pretraffic_preserves_pinned_history(self):
+        self.test_tz6v4_sealed_full_n_pretraffic_is_one_original_epoch(
+            preserve_history=True, pretraffic_only=True)
+
+    def test_s14_ordinary_learning_pretraffic_unchanged(self):
+        self.test_tz6v4_sealed_full_n_pretraffic_is_one_original_epoch(pretraffic_only=True)
+
+    def test_tz6v4_sealed_full_n_pretraffic_is_one_original_epoch(self, *,
+            preserve_history=False, pretraffic_only=False):
         """Real shared generator + sealed active schema3 + protected inodes.
 
         This source-only fixture explicitly constructs the FUTURE promoted
@@ -2722,10 +3337,25 @@ orchestrator_build_release "$1" "$2" "$3" "$4" "$5" "$6" shared-candidate "$7"
                 epoch = EpochReceipts(self.root / "epochs",
                                       owner_uid=os.geteuid(),
                                       writer_gid=writer_gid)
-                seed = epoch.seal_learning_pretraffic(
-                    queue, workspace=self.work, candidate_sha256=candidate,
-                    wire=wire, root_gid=root_gid, engine_uid=engine_uid,
-                    attest=lambda: True)
+                def seal(**kw):
+                    return epoch.seal_learning_pretraffic(
+                        queue, workspace=self.work, candidate_sha256=candidate,
+                        wire=wire, root_gid=root_gid, engine_uid=engine_uid,
+                        attest=lambda: True, **kw)
+                if preserve_history:
+                    from auto_detect_learning_gc import observe_completed_learning_history
+                    prior = "f" * 32
+                    self.assertNotEqual(prior, self.work.name)
+                    history = observe_completed_learning_history(epoch, queue,
+                        exclude=(self.work.name, prior))
+                    with patch.object(epoch, "prune_completed") as prune:
+                        with self.assertRaises(ReceiptRefused):
+                            seal(preserved_history=(prior, (*history[:3], "0" * 64)))
+                        self.assertFalse(epoch.root.exists())
+                        seed = seal(preserved_history=(prior, history))
+                        prune.assert_not_called()
+                else:
+                    seed = seal()
                 self.assertEqual(seed["schema"], 3)
                 self.assertFalse(seed["ack_authorized"])
                 self.assertEqual(len(seed["files"]), len(learning) + 2)
@@ -2735,6 +3365,21 @@ orchestrator_build_release "$1" "$2" "$3" "$4" "$5" "$6" shared-candidate "$7"
                 raw = (folder / "pretraffic.json").read_bytes()
                 self.assertEqual(json.loads(raw), seed)
                 self.assertFalse((folder / "epoch.json").exists())
+                if pretraffic_only:
+                    if preserve_history:
+                        # A second seed write cannot silently consume the
+                        # same durable preimage; a later coordinator must
+                        # read back the seed instead of rerunning creation.
+                        with patch.object(epoch, "prune_completed") as prune:
+                            with self.assertRaises(ReceiptRefused):
+                                seal(preserved_history=(prior, history))
+                            prune.assert_not_called()
+                    else:
+                        self.assertEqual(seal(), seed)
+                    self.assertEqual((folder / "pretraffic.json").read_bytes(), raw)
+                    self.assertEqual(set(os.listdir(folder)), {"pretraffic.json"})
+                    self.assertFalse(queue.segments())
+                    return
                 native = Path(learning[0][2])
                 native.write_bytes(b"video.example.com\n")
                 (data_root / "debug.log").write_bytes(

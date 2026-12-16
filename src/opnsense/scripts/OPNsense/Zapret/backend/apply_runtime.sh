@@ -71,11 +71,27 @@ apply_runtime_original_launcher_once()
     LAUNCHER_STDERR_CODE=
     [ "$#" -eq 5 ] || [ "$#" -eq 7 ] || [ "$#" -eq 8 ] || return 64
     if [ "$#" -eq 8 ]; then
-        [ "$8" = --inherited-queue ] || return 64
+        case "$8" in --inherited-queue|--running-learning-d16) ;; *) return 64 ;; esac
     fi
     apply_runtime_observer_preflight "$ACTIVE_DIR" || return 69
     _apply_observer_witness=
-    if /usr/bin/grep -Eq -- '(^|[[:space:]])--hostlist-auto=' \
+    if [ "$#" -eq 8 ] && [ "$8" = --running-learning-d16 ]; then
+        # A fresh WAL claim consumes the existing seed. Do not prepare,
+        # capture, lock P2a or seal a second epoch here.
+        [ "${_apply_native_schema:-}" = 3 ] && [ "$2" = "$ACTIVE_DIR/dvtws.args" ] &&
+            [ "$1" = "$DVTWS_BIN" ] && [ "$3" = "$CHILD_PIDFILE" ] &&
+            /usr/bin/grep -Eq -- '(^|[[:space:]])--hostlist-auto=' "$2" || return 69
+        _apply_d16_claim=$("$PYTHON_RUNTIME" "$BACKEND_DIR/auto_detect_effective_known.py" \
+            claim-running-learning-d16-shell launch "$6" "$7" --inherited-queue) || return 69
+        case "$_apply_d16_claim" in launch=*:p2k8i3:"$6":*) ;; *) return 70 ;; esac
+        _apply_d16_candidate="${_apply_d16_claim#launch=}"
+        _apply_d16_candidate="${_apply_d16_candidate%%:*}"
+        case "$_apply_d16_candidate" in ""|*[!0-9a-f]*) return 70 ;; esac
+        [ "${#_apply_d16_candidate}" = 64 ] || return 70
+        _apply_observer_witness="${_apply_d16_claim#*:}"
+        case "$_apply_observer_witness" in "p2k8i3:$6:"*) ;; *) return 70 ;; esac
+        set -- "$1" "$2" "$3" "$4" "$5" "$6" "$_apply_d16_candidate" "$8"
+    elif /usr/bin/grep -Eq -- '(^|[[:space:]])--hostlist-auto=' \
         "$ACTIVE_DIR/dvtws.args"; then
         # A real active observer MUST carry the independently attested native
         # Config candidate and original shared-work generation. An old-boot/
@@ -132,7 +148,9 @@ apply_runtime_original_launcher_once()
         # An ordinary/preview release may never create an active epoch.
         [ "$#" -eq 5 ] || return 69
     fi
-    if [ "$#" -eq 8 ]; then
+    if [ "$#" -eq 8 ] && [ "$8" = --running-learning-d16 ]; then
+        launcher_start_once "$1" "$2" "$3" "$4" "$5" 3<&- 4<&- || return 70
+    elif [ "$#" -eq 8 ]; then
         # The single original engine/daemon must never retain the P2a OFD.
         launcher_start_once "$1" "$2" "$3" "$4" "$5" 3<&- || return 1
     else
@@ -140,7 +158,7 @@ apply_runtime_original_launcher_once()
     fi
     if [ -n "$_apply_observer_witness" ]; then
         _apply_observer_pid=$(common_pidfile_read "$CHILD_PIDFILE") || {
-            launcher_stop "$CHILD_PIDFILE" 5
+            [ "${8:-}" = --running-learning-d16 ] || launcher_stop "$CHILD_PIDFILE" 5
             return 70
         }
         # Exact original PID/birth/absolute executable and original producer
@@ -164,15 +182,15 @@ apply_runtime_original_launcher_once()
                     "$BACKEND_DIR/auto_detect_post_drop.py" restore-learning \
                     "$_apply_observer_witness" "$_apply_observer_pid" \
                     "$DVTWS_BIN" "$6" "$7") || {
-                    launcher_stop "$CHILD_PIDFILE" 5
+                    [ "${8:-}" = --running-learning-d16 ] || launcher_stop "$CHILD_PIDFILE" 5
                     return 70
                 }
                 [ "$_apply_observer_result" = original-fd9-learning-postdrop=attested ] || {
-                    launcher_stop "$CHILD_PIDFILE" 5
+                    [ "${8:-}" = --running-learning-d16 ] || launcher_stop "$CHILD_PIDFILE" 5
                     return 70
                 }
                 ;;
-            *) launcher_stop "$CHILD_PIDFILE" 5; return 70 ;;
+            *) [ "${8:-}" = --running-learning-d16 ] || launcher_stop "$CHILD_PIDFILE" 5; return 70 ;;
         esac
     fi
 }

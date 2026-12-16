@@ -163,7 +163,8 @@ def completed_history_digest(rows: tuple) -> str:
 
 def observe_completed_learning_history(receipts: EpochReceipts,
                                        queue: DurableInbox | None, *,
-                                       exclude: tuple[str, ...]) -> tuple:
+                                       exclude: tuple[str, ...],
+                                       seed: tuple[str, bytes] | None = None) -> tuple:
     """Read-only pre-cut observation: no GC, creation, retirement or ACK.
 
     This is deliberately limited to qualified completed native learning
@@ -182,6 +183,11 @@ def observe_completed_learning_history(receipts: EpochReceipts,
              queue.writer_gid != receipts.writer_gid))):
         raise ReceiptRefused("historical_learning_preimage_scope")
 
+    if seed is not None and (type(seed) is not tuple or len(seed) != 2 or
+            seed[0] != exclude[0] or type(seed[1]) is not bytes or not seed[1] or
+            len(seed[1]) > 16 * 1024 or queue is None):
+        raise ReceiptRefused("historical_learning_pretraffic_scope")
+
     def identity(path):
         _directory(path, receipts.uid)
         info = path.lstat()
@@ -196,16 +202,36 @@ def observe_completed_learning_history(receipts: EpochReceipts,
         try:
             receipts.root.lstat()
         except FileNotFoundError:
-            return parent, None, ()
+            if seed is not None:
+                raise ReceiptRefused("historical_learning_pretraffic_missing")
+            return parent, None, (), None
         root = identity(receipts.root)
         names = tuple(sorted(os.listdir(receipts.root)))
-        if (len(names) > MAX_EPOCHS or any(not HEX32.fullmatch(name) or name in exclude
-                                         for name in names)):
+        if len(names) > MAX_EPOCHS or any(not HEX32.fullmatch(name) or
+                (name in exclude and (seed is None or name != seed[0])) for name in names):
             raise ReceiptRefused("historical_learning_preimage_namespace")
-        return parent, root, names
+        seed_pin = None
+        if seed is not None:
+            if seed[0] not in names:
+                raise ReceiptRefused("historical_learning_pretraffic_missing")
+            folder = receipts.root / seed[0]
+            folder_pin = identity(folder)
+            if set(os.listdir(folder)) != {"pretraffic.json"}:
+                raise ReceiptRefused("historical_learning_pretraffic_namespace")
+            path = folder / "pretraffic.json"
+            def file_pin(info):
+                return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns,
+                        info.st_ctime_ns, info.st_mode, info.st_nlink, info.st_uid, info.st_gid)
+            pin = file_pin(path.lstat())
+            if (_read(path, receipts.uid) != seed[1] or
+                    file_pin(path.lstat()) != pin or identity(folder) != folder_pin):
+                raise ReceiptRefused("historical_learning_pretraffic_changed")
+            seed_pin = (folder_pin, pin)
+            names = tuple(name for name in names if name != seed[0])
+        return parent, root, names, seed_pin
 
     original = namespace()
-    root, names = original[1:]
+    root, names = original[1:3]
     if names and queue is None:
         raise ReceiptRefused("historical_learning_preimage_p2a_required")
     rows = []
@@ -227,6 +253,43 @@ def observe_completed_learning_history(receipts: EpochReceipts,
         raise ReceiptRefused("historical_learning_preimage_changed")
     return ("completed" if names else ("absent" if root is None else "empty"),
             root, len(names), completed_history_digest(tuple(rows)))
+
+
+def verify_preserved_learning_history(receipts: EpochReceipts, queue: DurableInbox, *,
+                                      candidate: str, prior: str, expected: tuple,
+                                      seed_raw: bytes | None = None) -> tuple:
+    """D16 seed-only transaction: keep every pinned completed archive.
+
+    Before writing, require exact preimage and capacity for one generation.
+    After writing, the only allowed namespace delta is the exact seed folder;
+    directory timestamps/link count may change, but old root identity and all
+    completed archive identities/bytes must still match. No history GC.
+    """
+    from auto_detect_epoch_receipts import MAX_EPOCHS
+    if (type(expected) is not tuple or len(expected) != 4 or
+            expected[0] not in ("absent", "empty", "completed") or
+            type(expected[2]) is not int or not 0 <= expected[2] < MAX_EPOCHS or
+            (expected[1] is None) != (expected[0] == "absent") or
+            (expected[1] is not None and (type(expected[1]) is not tuple or len(expected[1]) != 8)) or
+            (expected[0] == "completed") != (expected[2] > 0) or
+            type(expected[3]) is not str):
+        raise ReceiptRefused("historical_learning_preservation_scope_or_capacity")
+    try:
+        current = observe_completed_learning_history(receipts, queue, exclude=(candidate, prior),
+            seed=None if seed_raw is None else (candidate, seed_raw))
+    except ReceiptRefused:
+        raise
+    except (OSError, ValueError, RuntimeError, TypeError, KeyError) as exc:
+        raise ReceiptRefused("historical_learning_preservation_unverified") from exc
+    if seed_raw is None:
+        if current != expected:
+            raise ReceiptRefused("historical_learning_preservation_preimage_changed")
+    elif (current[0] != ("completed" if expected[2] else "empty") or
+            current[2:] != expected[2:] or current[1] is None or
+            (expected[1] is not None and (current[1][:5] != expected[1][:5] or
+                current[1][5] != expected[1][5] + 1))):
+        raise ReceiptRefused("historical_learning_preservation_postimage_changed")
+    return current
 
 
 def erase_completed_learning(receipts: EpochReceipts, queue: DurableInbox,

@@ -427,6 +427,54 @@ class StoppedLearningRetirementTests(unittest.TestCase):
         self.assertEqual(snapshot[2:],(0,completed_history_digest(())))
         self.assertEqual(list(pristine.iterdir()),[])
 
+    def test_running_learning_history_allows_only_the_exact_new_seed(self):
+        from auto_detect_learning_gc import observe_completed_learning_history, verify_preserved_learning_history
+        from auto_detect_epoch_receipts import ReceiptRefused, _canonical, _write_once
+        tips = self._completed_learning_history(count=6)
+        (self.epoch_root / GEN).rmdir()
+        candidate, prior = "f" * 32, "e" * 32
+        with self.queue.exclusive(), patch.object(CursorChain, "learning_tip",
+                side_effect=lambda proof, workspace, **kw: tips[proof.generation]):
+            expected = observe_completed_learning_history(self.receipts, self.queue,
+                exclude=(candidate, prior))
+            with patch("auto_detect_epoch_receipts.MAX_EPOCHS", 6):
+                with self.assertRaises(ReceiptRefused):
+                    verify_preserved_learning_history(self.receipts, self.queue,
+                        candidate=candidate, prior=prior, expected=expected)
+            self.assertFalse((self.epoch_root / candidate).exists())
+            folder = self.epoch_root / candidate
+            raw = _canonical({"schema":3, "kind":"original-fd9-learning-pretraffic-zero",
+                "generation":candidate, "ack_authorized":False})
+            before = {p: p.read_bytes() for gen in tips for p in
+                (self.epoch_root / gen).rglob("*") if p.is_file()}
+            folder.mkdir(mode=0o700)
+            _write_once(folder, "pretraffic.json", raw, self.uid)
+            verify_preserved_learning_history(self.receipts, self.queue,
+                candidate=candidate, prior=prior, expected=expected, seed_raw=raw)
+            self.assertEqual({p: p.read_bytes() for p in before}, before)
+            with self.assertRaises(ReceiptRefused):
+                observe_completed_learning_history(self.receipts, self.queue,
+                    exclude=(candidate, prior))
+            with self.assertRaises(ReceiptRefused):
+                verify_preserved_learning_history(self.receipts, self.queue,
+                    candidate=candidate, prior=prior, expected=expected, seed_raw=raw+b" ")
+            (folder / "epoch.json").write_bytes(b"foreign activation")
+            with self.assertRaises(ReceiptRefused):
+                verify_preserved_learning_history(self.receipts, self.queue,
+                    candidate=candidate, prior=prior, expected=expected, seed_raw=raw)
+            (folder / "epoch.json").unlink()
+            (self.epoch_root / prior).mkdir(mode=0o700)
+            with self.assertRaises(ReceiptRefused):
+                verify_preserved_learning_history(self.receipts, self.queue,
+                    candidate=candidate, prior=prior, expected=expected, seed_raw=raw)
+            (self.epoch_root / prior).rmdir()
+            old = next(iter(tips))
+            archive = self.epoch_root / old / "learning-retirement" / "old-debug.log"
+            self._file(archive, b"changed historical bytes")
+            with self.assertRaises((ReceiptRefused, LearningRetirementRefused)):
+                verify_preserved_learning_history(self.receipts, self.queue,
+                    candidate=candidate, prior=prior, expected=expected, seed_raw=raw)
+
     def test_inert_original_idle_preimage_borrows_existing_queue_only(self):
         from neutral_schema3_quiescent_preimage import (
             _observe_idle_producer, QuiescentPreimageRefused)

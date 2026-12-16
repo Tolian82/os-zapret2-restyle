@@ -630,6 +630,53 @@ class PostDropContract(unittest.TestCase):
             os.close(fd)
         self.assertEqual(self.capture().identities, witness.identities)
 
+    def test_running_learning_fresh_inherited_producer_only(self):
+        from auto_detect_storage import prepare_inherited_learning_inboxes, StorageRefused
+        names = tuple(f"learning-{'a'*32}-{n}.txt" for n in (3,4))
+        queue = DurableInbox(self.root, owner_uid=self.owner, writer_gid=self.gid)
+        with queue.exclusive():
+            base = {name:(self.root/name).lstat() for name in ("pending","worker.lock","inbox.txt","debug.log")}
+            # Missing base data is never provisioned by this private path.
+            (self.root/"debug.log").rename(self.root.parent/"saved-debug")
+            with self.assertRaises((StorageRefused,OSError)):
+                prepare_inherited_learning_inboxes(queue,names)
+            self.assertFalse((self.root/"debug.log").exists())
+            (self.root.parent/"saved-debug").rename(self.root/"debug.log")
+            base = {name:(self.root/name).lstat() for name in base}
+            prepare_inherited_learning_inboxes(queue,names)
+            for name, old in base.items():
+                now = (self.root/name).lstat()
+                self.assertEqual((now.st_dev,now.st_ino,now.st_mtime_ns,now.st_ctime_ns),
+                                 (old.st_dev,old.st_ino,old.st_mtime_ns,old.st_ctime_ns))
+            proof = _capture(self.root,root_uid=self.owner,root_gid=self.gid,
+                engine_uid=self.engine,engine_gid=self.gid,learning_names=names,queue_fd=queue.locked_fd)
+            self.assertEqual(len(proof.identities),4)
+            with self.assertRaises(StorageRefused):
+                prepare_inherited_learning_inboxes(queue,names)
+            self.assertEqual(queue.segments(),[])
+
+    def test_running_learning_partial_prepare_not_replayable(self):
+        import auto_detect_storage as storage
+        names = tuple(f"learning-{'a'*32}-{n}.txt" for n in (3,4))
+        queue = DurableInbox(self.root, owner_uid=self.owner, writer_gid=self.gid)
+        with queue.exclusive():
+            prior = tuple((self.root/name).lstat().st_ino
+                                                     for name in ("inbox.txt","debug.log","worker.lock"))
+            entry = storage._entry
+            def fail_second(root,name,**kw):
+                if name == names[1]:
+                    raise OSError("fixture lost second inode creation")
+                return entry(root,name,**kw)
+            with patch.object(storage,"_entry",side_effect=fail_second):
+                with self.assertRaises(OSError):
+                    storage.prepare_inherited_learning_inboxes(queue,names)
+            self.assertTrue((self.root/names[0]).exists())
+            self.assertFalse((self.root/names[1]).exists())
+            with self.assertRaises(storage.StorageRefused):
+                storage.prepare_inherited_learning_inboxes(queue,names)
+            self.assertEqual(tuple((self.root/name).lstat().st_ino
+                                   for name in ("inbox.txt","debug.log","worker.lock")),prior)
+
     def test_bound_learning_capture_borrows_exact_original_queue(self):
         name = "learning-" + "a" * 32 + "-3.txt"
         path = self.root / name

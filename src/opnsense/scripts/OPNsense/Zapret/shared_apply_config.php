@@ -27,6 +27,11 @@ final class SharedApplyConfigWorker
 {
     public const ROOT = '/var/db/zapret2/shared-work';
     private const MAX_PLAN = 4 * 1024 * 1024;
+    private const LEARNING_STEPS = [
+        'running-learning-prepare' => 'running-learning-prepare-locked',
+        'running-learning-launch' => 'running-learning-launch-locked',
+        'running-learning-abort' => 'running-learning-abort-locked',
+    ];
 
     private static function secureFile(string $path, bool $directory, int $owner): void
     {
@@ -595,16 +600,17 @@ final class SharedApplyConfigWorker
             'begin-stopped-found-save-locked'], true);
         $begin = $mode === 'begin-found-save-locked' || $boundBegin;
         $runningFoundBegin = $boundBegin && $runtimeMode === '1';
+        $learningStep = in_array($mode, self::LEARNING_STEPS, true);
         $runningBoundWrite = in_array($mode, ['write-running-bound-handoff-locked',
             'write-stopped-bound-handoff-locked'], true);
-        $managedWrite = in_array($mode, ['write-managed-handoff-locked',
+        $managedWrite = $mode === 'running-learning-prepare-locked' || in_array($mode, ['write-managed-handoff-locked',
             'write-first-disabled-handoff-locked', 'write-first-enabled-handoff-locked',
             'write-running-bound-handoff-locked', 'write-stopped-bound-handoff-locked'], true);
         $changedAuto = in_array($mode, ['write-changed-auto-handoff-locked',
             'confirm-changed-auto-config-locked', 'recover-changed-auto-config-locked'], true);
         $savedStartExecute = $mode === 'execute-saved-start-locked';
         $savedStartReconcile = $mode === 'reconcile-saved-auto-running-locked';
-        $joined = $changedAuto || in_array($mode, ['confirm-running-found-save-locked', 'confirm-stopped-found-save-locked', 'recover-bound-found-locked', 'finish-bound-found-locked', 'finish-ordinary-restore-locked', 'recover-managed-config-locked',
+        $joined = $learningStep || $changedAuto || in_array($mode, ['confirm-running-found-save-locked', 'confirm-stopped-found-save-locked', 'recover-bound-found-locked', 'finish-bound-found-locked', 'finish-ordinary-restore-locked', 'recover-managed-config-locked',
             'begin-managed-config-save-locked', 'confirm-managed-config-save-locked',
             'write-managed-handoff-locked', 'write-first-disabled-handoff-locked',
             'write-first-enabled-handoff-locked', 'recover-first-config-locked', 'archive-first-restored-locked', 'prepare-first-retry-locked', 'recover-first-retry-prepared-locked',
@@ -619,7 +625,7 @@ final class SharedApplyConfigWorker
                         $baseDigest === null || !preg_match('/^[a-f0-9]{64}$/D', $baseDigest))
                     : ($runtimeMode !== null || $whileP2Held !== null || $baseDigest !== null)) ||
             ($queueStream !== null && (!is_resource($queueStream) ||
-                !in_array($mode, ['write-managed-handoff-locked', 'begin-managed-config-save-locked',
+                !$learningStep && !in_array($mode, ['write-managed-handoff-locked', 'begin-managed-config-save-locked',
                     'confirm-managed-config-save-locked', 'begin-bound-found-save-locked',
                     'finish-bound-found-locked', 'recover-bound-found-locked', 'recover-found-locked',
                     'confirm-found-save-locked',
@@ -630,7 +636,7 @@ final class SharedApplyConfigWorker
                     'recover-stopped-bound-config-locked', 'recover-inert-remove-locked', 'install-auto-remove-restore-locked', 'verify-auto-remove-restored-locked', 'resume-auto-remove-joined-locked', 'transfer-auto-remove-cold-retry-locked', 'rollback-auto-remove-pristine-locked', 'execute-auto-remove-trial-locked', 'write-running-bound-handoff-locked', 'confirm-running-bound-config-locked',
                     'recover-running-bound-config-locked', 'write-changed-auto-handoff-locked',
                     'confirm-changed-auto-config-locked', 'recover-changed-auto-config-locked'], true))) ||
-            (($savedStartExecute || $savedStartReconcile || $changedAuto ||
+            (($savedStartExecute || $savedStartReconcile || $changedAuto || $mode === 'running-learning-launch-locked' ||
                 in_array($mode, ['install-auto-remove-restore-locked', 'verify-auto-remove-restored-locked', 'resume-auto-remove-joined-locked', 'transfer-auto-remove-cold-retry-locked', 'rollback-auto-remove-pristine-locked', 'execute-auto-remove-trial-locked'], true)) && !is_resource($queueStream))) {
             throw new \RuntimeException('Unqualified original cold native mode');
         }
@@ -702,7 +708,7 @@ final class SharedApplyConfigWorker
             try {
                 if ($joined) {
                     [$output, $failed, $code] = self::joinOrdinaryRestoreChild($proc, $pipes,
-                        ($mode === 'recover-bound-found-locked') ? 300.0 :
+                        ($learningStep || $mode === 'recover-bound-found-locked') ? 300.0 :
                         (($changedAuto || $savedStartExecute || $savedStartReconcile || $runningBoundWrite || in_array($mode, ['recover-running-bound-config-locked', 'recover-stopped-bound-config-locked', 'recover-inert-remove-locked', 'install-auto-remove-restore-locked', 'verify-auto-remove-restored-locked', 'resume-auto-remove-joined-locked', 'transfer-auto-remove-cold-retry-locked', 'rollback-auto-remove-pristine-locked', 'execute-auto-remove-trial-locked', 'archive-first-restored-locked', 'prepare-first-retry-locked', 'recover-first-retry-prepared-locked'], true)) ? 150.0 : 40.0));
                     $proc = null;
                     if ($firstTrace) {
@@ -1167,7 +1173,7 @@ final class SharedApplyConfigWorker
      */
     private static function nativeConfigActionPages(string $action, bool $found, bool $savedStart): array
     {
-        return $found || $savedStart || in_array($action, [
+        return $found || $savedStart || isset(self::LEARNING_STEPS[$action]) || in_array($action, [
             'managed-save', 'managed-save-recover', 'managed-apply',
             'stopped-bound-apply', 'stopped-bound-recover', 'inert-remove-recover', 'auto-remove-restore-tree', 'auto-remove-verify-restored', 'auto-remove-recovery-join', 'auto-remove-trial-join', 'auto-remove-cold-retry', 'auto-remove-pristine-rollback',
         ], true) ? ['strategies'] : ['voice', 'strategies'];
@@ -1179,6 +1185,52 @@ final class SharedApplyConfigWorker
         return hash('sha256', implode("\0", [
             $plan['page'], $base, $candidate, $planSha, implode(',', $plan['changed_fields']),
         ]));
+    }
+
+    /** Private D15/D16 under the original lock. No Config save or Apply receipt. */
+    private static function runRunningLearningStep(string $action, array $plan, string $planSha,
+        string $id, object $config, callable $factory, callable $joined, bool $hasQueue): array
+    {
+        $mode = self::LEARNING_STEPS[$action] ?? null;
+        if ($mode === null || ($action === 'running-learning-launch' && !$hasQueue) ||
+            ($plan['page'] ?? null) !== 'strategies' || ($plan['result'] ?? null) !== 'prepared' ||
+            ($plan['changed_fields'] ?? null) !== ['hostlist.mode'] ||
+            ($plan['candidate']['general']['enabled'] ?? null) !== '1' ||
+            ($plan['candidate']['hostlist']['mode'] ?? null) !== 'auto' ||
+            !preg_match('/^[a-f0-9]{64}$/D', $planSha) || !preg_match('/^[a-f0-9]{32}$/D', $id)) {
+            throw new \RuntimeException('Unqualified RUNNING learning step');
+        }
+        $projection = self::managedModelPlan($plan);
+        $config->lock();
+        try {
+            $model = $factory();
+            $current = $model->getNodes();
+            $base = VoiceSettingsSnapshot::digest($current);
+            if (($current['general']['enabled'] ?? null) !== '1' ||
+                !in_array(VoiceModelValues::text($current['hostlist']['mode'] ?? ''), ['list','all'], true) ||
+                $base !== ($plan['dependencies'] ?? null)) {
+                throw new \RuntimeException('Original learning Config base changed');
+            }
+            $proof = self::preflight($projection, $current, 'strategies', $model);
+            if ($proof['snapshot'] !== $proof['candidate'] || $proof['candidate'] === $base) {
+                throw new \RuntimeException('Original learning Config projection changed');
+            }
+            $digest = self::configSaveWitness($plan, $planSha, $base, $proof['candidate']);
+            $reply = $joined($mode, hash('sha256', $digest . "\0" . $base));
+            $allowed = match ($action) {
+                'running-learning-prepare' => [$hasQueue ? 'installed' : 'claimed'],
+                'running-learning-launch' => ['launched'],
+                'running-learning-abort' => $hasQueue ? ['closing','restored'] : ['restored'],
+            };
+            if (!in_array($reply['result'] ?? null, $allowed, true) ||
+                $reply !== ['result'=>$reply['result'], 'id'=>$id] ||
+                VoiceSettingsSnapshot::digest($factory()->getNodes()) !== $base) {
+                throw new \RuntimeException('Original learning step requires recovery');
+            }
+            return $reply;
+        } finally {
+            $config->unlock();
+        }
     }
 
     /** Reuse the sole original Config writer for managed Apply.
@@ -1466,6 +1518,7 @@ final class SharedApplyConfigWorker
             }
         }
         $action = $argv[1] ?? '';
+        $learningStep = isset(self::LEARNING_STEPS[$action]);
         $savedStart = in_array($action, ['saved-start-locked-preflight', 'saved-start-locked-execute', 'saved-start-locked-reconcile'], true);
         $changedAuto = in_array($action, ['changed-auto-apply','changed-auto-recover'], true);
         $savedStartAttempted = false;
@@ -1481,12 +1534,12 @@ final class SharedApplyConfigWorker
         $queueSave = ($action === 'found-bound-save' && count($argv) === 6 &&
             preg_match('/^--queue-fd=([1-9][0-9]{0,3})$/D',
                 (string)$argv[5], $matches) === 1);
-        $queueOther = (in_array($action, ['found-recover', 'found-bound-finish', 'found-bound-recover',
+        $queueOther = (($learningStep || in_array($action, ['found-recover', 'found-bound-finish', 'found-bound-recover',
                 'ordinary-restore-finish', 'managed-save-recover',
                 'ordinary-first-recover', 'ordinary-first-archive', 'first-enabled-apply',
                 'saved-start-locked-preflight', 'saved-start-locked-execute', 'saved-start-locked-reconcile',
                 'stopped-bound-apply', 'stopped-bound-recover', 'inert-remove-recover', 'auto-remove-restore-tree', 'auto-remove-verify-restored', 'auto-remove-recovery-join', 'auto-remove-trial-join', 'auto-remove-cold-retry', 'auto-remove-pristine-rollback', 'running-bound-apply', 'running-bound-recover',
-                'changed-auto-apply','changed-auto-recover'], true) &&
+                'changed-auto-apply','changed-auto-recover'], true)) &&
             count($argv) === 5 &&
             preg_match('/^--queue-fd=([1-9][0-9]{0,3})$/D',
                 (string)$argv[4], $matches) === 1);
@@ -1501,17 +1554,19 @@ final class SharedApplyConfigWorker
         $expectedCount = ($queueSave || $queueRetry || $stoppedBound) ? 6 :
             ((in_array($action, ['found-save', 'found-bound-save'], true) ||
                 $queueOther) ? 5 : 4);
-        // Only this outer trial handoff borrows a dynamically numbered OFD.
+        // The outer trial and learning steps borrow dynamically numbered OFDs.
         // openOriginalFoundQueue verifies it; originalLockedFileEvidence
         // maps the same stream to the locked Python child's fixed FD3.
         if (($action === 'auto-remove-trial-join' &&
                 (!$queueOther || $queueFd < 3 || $queueFd > 1024 || $queueFd === 9)) ||
             ((in_array($action, ['saved-start-locked-execute', 'saved-start-locked-reconcile', 'auto-remove-restore-tree', 'auto-remove-verify-restored', 'auto-remove-recovery-join', 'auto-remove-cold-retry', 'auto-remove-pristine-rollback'], true) || $changedAuto) && (!$queueOther || $queueFd !== 3)) ||
+            ($learningStep && (($action === 'running-learning-launch' && !$queueOther) ||
+                ($queueOther && ($queueFd < 3 || $queueFd > 1024 || $queueFd === 9)))) ||
             ($changedAuto && $argv[3] !== 'strategies') ||
             ($retry && (!$queueRetry || $argv[3] !== 'strategies')) || count($argv) !== $expectedCount ||
-            !in_array($action, ['preflight', 'save', 'saved', 'managed-save', 'managed-apply', 'first-disabled-apply', 'first-enabled-apply', 'running-bound-apply', 'running-bound-recover', 'stopped-bound-apply', 'stopped-bound-recover', 'inert-remove-recover', 'auto-remove-restore-tree', 'auto-remove-verify-restored', 'auto-remove-recovery-join', 'auto-remove-trial-join', 'auto-remove-cold-retry', 'auto-remove-pristine-rollback',
+            (!$learningStep && !in_array($action, ['preflight', 'save', 'saved', 'managed-save', 'managed-apply', 'first-disabled-apply', 'first-enabled-apply', 'running-bound-apply', 'running-bound-recover', 'stopped-bound-apply', 'stopped-bound-recover', 'inert-remove-recover', 'auto-remove-restore-tree', 'auto-remove-verify-restored', 'auto-remove-recovery-join', 'auto-remove-trial-join', 'auto-remove-cold-retry', 'auto-remove-pristine-rollback',
                 'ordinary-cold', 'ordinary-restore-finish', 'ordinary-first-recover', 'ordinary-first-archive', 'ordinary-first-retry', 'ordinary-first-retry-recover', 'managed-save-recover',
-                'saved-start-locked-preflight', 'saved-start-locked-execute', 'saved-start-locked-reconcile', 'changed-auto-apply','changed-auto-recover', ...$foundActions], true) ||
+                'saved-start-locked-preflight', 'saved-start-locked-execute', 'saved-start-locked-reconcile', 'changed-auto-apply','changed-auto-recover', ...$foundActions], true)) ||
             !in_array($argv[3], self::nativeConfigActionPages($action, $found, $savedStart), true)) {
             fwrite(STDERR, "usage: shared_apply_config.php preflight|save ID voice|strategies\n");
             return 64;
@@ -1546,7 +1601,7 @@ final class SharedApplyConfigWorker
             } elseif ($queueFd !== null) {
                 $queueStream = self::openOriginalFoundQueue($queueFd);
             }
-            if ($retry || $archive || $found || $savedStart || $changedAuto || in_array($action, ['ordinary-cold', 'ordinary-restore-finish', 'ordinary-first-recover',
+            if ($learningStep || $retry || $archive || $found || $savedStart || $changedAuto || in_array($action, ['ordinary-cold', 'ordinary-restore-finish', 'ordinary-first-recover',
                 'save', 'saved', 'managed-save', 'managed-save-recover', 'managed-apply',
                 'first-disabled-apply', 'first-enabled-apply', 'running-bound-apply', 'running-bound-recover', 'stopped-bound-apply', 'stopped-bound-recover', 'inert-remove-recover', 'auto-remove-restore-tree', 'auto-remove-verify-restored', 'auto-remove-recovery-join', 'auto-remove-trial-join', 'auto-remove-cold-retry', 'auto-remove-pristine-rollback'], true)) {
                 // Core may repair unreadable Config from a backup on load.
@@ -1561,6 +1616,18 @@ final class SharedApplyConfigWorker
             }
             $config = \OPNsense\Core\Config::getInstance();
             $factory = static fn() => new \OPNsense\Zapret\Zapret();
+            if ($learningStep) {
+                if ($action === 'running-learning-prepare' &&
+                    ((@fstat(STDIN)['mode'] ?? 0) & 0170000) !== 0010000) {
+                    throw new \RuntimeException('Original learning FIFO required');
+                }
+                $id = $argv[2];
+                $result = self::runRunningLearningStep($action, $plan, $planSha, $id, $config, $factory,
+                    static fn(string $mode, string $proof): array => self::originalLockedFileEvidence(
+                        $config, $id, $mode, $proof, null, null, $queueStream), is_resource($queueStream));
+                $receipt = json_encode($result, JSON_THROW_ON_ERROR) . "\n";
+                return fwrite(STDOUT, $receipt) === strlen($receipt) ? 0 : 70;
+            }
             if (in_array($action, ['found-save', 'found-bound-save'], true)) {
                 $bound = $action === 'found-bound-save';
                 if ($bound) {
@@ -2095,6 +2162,10 @@ final class SharedApplyConfigWorker
             fwrite(STDERR, "ERROR: native shared Config save uncertain; retain recovery evidence\n");
             return 70;
         } catch (\Throwable $error) {
+            if ($learningStep) {
+                fwrite(STDERR, "ERROR: original RUNNING learning step requires journal review\n");
+                return 70;
+            }
             if ($changedAuto) {
                 fwrite(STDERR, "ERROR: original changed Auto outcome requires journal review\n");
                 return 70;

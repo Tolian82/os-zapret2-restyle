@@ -379,6 +379,144 @@ echo 'S14_D15_JOINED_RESTORE_SHELL_HANDOFF=PASS'
 mkdir -p "$ROOT/physical-work/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
 cp -R "$ROOT/two" "$ROOT/physical-work/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/release"
 sed "s|/var/db/zapret2/shared-work/|$ROOT/physical-work/|g" "$ROOT/d15-dispatch.sh" > "$ROOT/joined-dispatch.sh"
+# Learning D15 uses the same installer and quiescent restore, never D16.
+learning_op=cccccccccccccccccccccccccccccccc
+mkdir -p "$ROOT/physical-work/$learning_op"
+cp -R "$ROOT/two" "$ROOT/physical-work/$learning_op/release"
+printf '%s\n' '--hostlist-auto=/not-used' > "$ROOT/physical-work/$learning_op/release/dvtws.args"
+printf '%s\n' '{"schema":3}' > "$ROOT/physical-work/$learning_op/release/auto-detect-generation.json"
+cat > "$ROOT/learning-d15-guard" <<'SH'
+#!/bin/sh
+[ "$2" = guard-running-learning-d15-shell ] || exit 64
+case "$3" in prepare|restore) ;; *) exit 64 ;; esac
+: <&4
+if [ "$#" = 6 ]; then [ "$6" = --inherited-queue ] || exit 64; : <&3; else [ "$#" = 5 ] || exit 64; fi
+case "$LEARNING_GUARD" in refuse) exit 69 ;; malformed) echo running-learning-d15-shell=bad; exit 0 ;; esac
+printf '%s\n' running-learning-d15-shell=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+SH
+chmod 0700 "$ROOT/learning-d15-guard"
+for queue in absent idle; do
+    (
+        . "$ROOT/joined-dispatch.sh"
+        PYTHON_RUNTIME="$ROOT/learning-d15-guard"; BACKEND_DIR="$BASE"
+        ACTIVE_DIR="$ROOT/learning-d15-active-$queue"; BACKUP_ROOT="$ROOT/learning-d15-backup-$queue"
+        CHILD_PIDFILE="$ROOT/learning-d15-child-$queue"; SUPERVISOR_DAEMON_PIDFILE="$ROOT/learning-d15-sd-$queue"
+        SUPERVISOR_MONITOR_PIDFILE="$ROOT/learning-d15-sm-$queue"
+        cp -R "$ROOT/one" "$ACTIVE_DIR"
+        PROCESS=1; MONITOR=1; FW=active; FW_STAGE=0; before_launches=$LAUNCH_CALLS
+        witness=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+        # Native generation authorization is separately exercised by Python;
+        # the portable shell harness has no FreeBSD jq/FD9 environment.
+        apply_runtime_observer_preflight() {
+            if [ -f "$1/auto-detect-generation.json" ]; then
+                grep -q '^--hostlist-auto=' "$1/dvtws.args"
+            else ! grep -q '^--hostlist-auto=' "$1/dvtws.args"; fi
+        }
+        apply_runtime_activate_finish() { fail "learning D15 reached D16"; }
+        open_descriptors() {
+            exec 4<"$ROOT/learning-d15-guard"
+            if [ "$queue" = idle ]; then exec 3<"$ROOT/learning-d15-guard"; else exec 3<&-; fi
+        }
+        closed_descriptors() {
+            if ( : <&3 ) 2>/dev/null || ( : <&4 ) 2>/dev/null; then fail "learning D15 leaked FD3/4"; fi
+        }
+        launcher_start_once() { closed_descriptors; LAUNCH_CALLS=$((LAUNCH_CALLS+1)); PROCESS=1; }
+        supervisor_start() { closed_descriptors; MONITOR=1; }
+        queue_arg=; [ "$queue" != idle ] || queue_arg=--inherited-queue
+        for LEARNING_GUARD in refuse malformed; do
+            export LEARNING_GUARD; open_descriptors; rc=0
+            service_dispatch shared-apply-running-learning-d15 prepare "$learning_op" "$witness" ${queue_arg:+"$queue_arg"} || rc=$?
+            [ "$rc" = 69 ] && [ "$PROCESS:$MONITOR:$FW_STAGE:$LAUNCH_CALLS" = "1:1:0:$before_launches" ] || fail "learning D15 guard mutated runtime"
+        done
+        LEARNING_GUARD=ok; open_descriptors
+        service_dispatch shared-apply-running-learning-d15 prepare "$learning_op" "$witness" ${queue_arg:+"$queue_arg"} > "$ROOT/learning-d15-reply" || fail "learning D15 prepare"
+        [ "$(cat "$ROOT/learning-d15-reply")" = running-learning-d15=installed ] &&
+            [ "$PROCESS:$MONITOR:$FW_STAGE:$LAUNCH_CALLS" = "0:0:0:$before_launches" ] &&
+            [ -f "$ACTIVE_DIR/auto-detect-generation.json" ] &&
+            [ "$(cat "$APPLY_BACKUP/voice-plan.json")" = one ] || fail "learning D15 installed state"
+        orchestrator_stop_processes() { fail "learning D15 restore repeated Stop"; }
+        open_descriptors
+        service_dispatch shared-apply-running-learning-d15 restore "$learning_op" "$witness" ${queue_arg:+"$queue_arg"} > "$ROOT/learning-d15-reply" || fail "learning D15 restore"
+        [ "$(cat "$ROOT/learning-d15-reply")" = running-learning-d15=restored ] &&
+            [ "$PROCESS:$MONITOR:$FW_STAGE" = 1:1:0 ] && [ "$LAUNCH_CALLS" -eq "$((before_launches+1))" ] &&
+            [ "$(cat "$ACTIVE_DIR/voice-plan.json")" = one ] && [ ! -e "$ACTIVE_DIR/auto-detect-generation.json" ] || fail "learning D15 restored state"
+    ) || fail "learning D15 $queue"
+done
+echo 'S14_RUNNING_LEARNING_D15_SHELL_HANDOFF=PASS'
+# The existing launcher must consume the exact sealed N-file witness once.
+# Test the real service entry with modeled native guard, launcher and drop.
+cat > "$ROOT/d16-learning-python" <<'SH'
+#!/bin/sh
+set -eu
+: <&3; : <&4
+case "$2" in
+    claim-running-learning-d16-shell)
+        [ "$#" = 6 ] && [ "$6" = --inherited-queue ] || exit 64
+        case "$3" in
+            launch)
+                [ ! -e "$MARK" ] || exit 69
+                : > "$MARK"
+                [ "$FAULT" != bad-wire ] || { echo invalid; exit 0; }
+                echo "launch=$5:p2k8i3:$4:2:proof" ;;
+            stop)
+                [ -e "$MARK" ] && [ ! -e "$MARK.stop" ] || exit 69
+                : > "$MARK.stop"
+                echo "stop=2511:Wed Dec 16 01:02:03 2026" ;;
+            *) exit 64 ;;
+        esac ;;
+    restore-learning)
+        [ "$#" = 7 ] && [ "$3" = "p2k8i3:$6:2:proof" ] && [ "$4" = 2511 ] || exit 69
+        [ "$FAULT" != drop ] || exit 70
+        echo original-fd9-learning-postdrop=attested ;;
+    *) echo unexpected > "$MARK.reseed"; exit 69 ;;
+esac
+SH
+chmod 0700 "$ROOT/d16-learning-python"
+for FAULT in ok bad-wire drop launch; do
+    (
+        . "$ROOT/joined-dispatch.sh"
+        export FAULT
+        MARK="$ROOT/d16-$FAULT"; export MARK
+        PYTHON_RUNTIME="$ROOT/d16-learning-python"; BACKEND_DIR="$BASE"
+        ACTIVE_DIR="$ROOT/physical-work/$learning_op/release"
+        CHILD_PIDFILE="$ROOT/d16-child"; DVTWS_BIN=/dummy/dvtws2; DVTWS_LOG=/dev/null
+        witness=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+        apply_runtime_observer_preflight() { _apply_native_schema=3; }
+        common_pidfile_read() { echo 2511; }
+        launcher_start_once() {
+            if ( : <&3 ) 2>/dev/null || ( : <&4 ) 2>/dev/null; then fail "D16 leaked FD3/4"; fi
+            LAUNCH_CALLS=$((LAUNCH_CALLS+1))
+            [ "$FAULT" != launch ] || return 1
+        }
+        launcher_stop() {
+            [ "$#" = 5 ] && [ "$3" = classify-timeout ] && [ "$4" = 2511 ] &&
+                [ "$5" = "Wed Dec 16 01:02:03 2026" ] || fail "unmatched D16 Stop"
+            : > "$MARK.signalled"
+        }
+        supervisor_start() { fail "D16 reached supervisor"; }
+        firewall_shared_runtime() { fail "D16 reached IPFW"; }
+        apply_runtime_restore() { fail "bypassed zero-cut proof"; }
+        d16() { service_dispatch shared-apply-running-learning-d16 "$1" "$learning_op" "$witness" --inherited-queue; }
+        exec 3<"$PYTHON_RUNTIME" 4<"$PYTHON_RUNTIME"
+        LAUNCH_CALLS=0; rc=0
+        d16 launch > "$MARK.out" || rc=$?
+        [ -e "$MARK" ] && [ ! -e "$MARK.reseed" ] || fail "D16 skipped claim or reseeded"
+        if [ "$FAULT" = bad-wire ]; then [ "$LAUNCH_CALLS" = 0 ] || fail "stale wire"
+        else [ "$LAUNCH_CALLS" = 1 ] || fail "D16 launch count"; fi
+        if [ "$FAULT" = ok ]; then
+            [ "$rc" = 0 ] && [ "$(cat "$MARK.out")" = running-learning-d16=launched ] || fail "D16 receipt"
+            d16 stop > "$MARK.out" && [ -e "$MARK.signalled" ] &&
+                [ "$(cat "$MARK.out")" = running-learning-d16=stopped ] || fail "D16 stop"
+            if d16 stop; then fail "duplicate D16 stop"; fi
+        else
+            [ "$rc" != 0 ] && [ ! -s "$MARK.out" ] && [ ! -e "$MARK.signalled" ] || fail "D16 false success"
+        fi
+        before=$LAUNCH_CALLS
+        if d16 launch; then fail "duplicate D16"; fi
+        [ "$before" = "$LAUNCH_CALLS" ] || fail "D16 replay"
+    ) || fail "D16 $FAULT"
+done
+echo 'S14_RUNNING_LEARNING_D16_SHELL_HANDOFF=PASS'
 cat > "$ROOT/joined-guard" <<'SH'
 #!/bin/sh
 [ "$#" -eq 6 ] && [ "$6" = --inherited-queue ] || exit 64

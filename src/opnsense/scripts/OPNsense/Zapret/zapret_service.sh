@@ -6600,6 +6600,60 @@ service_dispatch()
             [ "$APPLY_PHASE" = idle ] || return 70
             printf '%s\n' running-bound-physical=restored
             ;;
+        shared-apply-running-learning-d16)
+            [ "$#" = 5 ] && [ "$5" = --inherited-queue ] && [ -x "$PYTHON_RUNTIME" ] || return 64
+            case "$3$4" in *[!a-f0-9]*) return 64 ;; esac
+            [ "${#3}" = 32 ] && [ "${#4}" = 64 ] || return 64
+            case "$2" in
+                launch)
+                    apply_runtime_original_launcher_once "$DVTWS_BIN" "$ACTIVE_DIR/dvtws.args" \
+                        "$CHILD_PIDFILE" "$DVTWS_LOG" 5 "$3" "$4" --running-learning-d16 >/dev/null || return 70
+                    printf '%s\n' running-learning-d16=launched ;;
+                stop)
+                    _learning_stop=$("$PYTHON_RUNTIME" "$BACKEND_DIR/auto_detect_effective_known.py" \
+                        claim-running-learning-d16-shell stop "$3" "$4" --inherited-queue) || return 69
+                    case "$_learning_stop" in stop=?*:?*) ;; *) return 70 ;; esac
+                    _learning_stop="${_learning_stop#stop=}"
+                    _learning_pid="${_learning_stop%%:*}"
+                    case "$_learning_pid" in ""|*[!0-9]*) return 70 ;; esac
+                    launcher_stop "$CHILD_PIDFILE" 5 classify-timeout "$_learning_pid" \
+                        "${_learning_stop#*:}" >/dev/null 3<&- 4<&- || return 70
+                    printf '%s\n' running-learning-d16=stopped ;;
+                *) return 64 ;;
+            esac
+            ;;
+        shared-apply-running-learning-d15)
+            # Private D15 only. The original parent retains FD9/P2a/FD4;
+            # no candidate launcher, producer or epoch may execute here.
+            [ "$#" -eq 4 ] || { [ "$#" -eq 5 ] && [ "$5" = --inherited-queue ]; } || return 64
+            case "$2" in prepare|restore) ;; *) return 64 ;; esac
+            case "$3" in ""|*[!a-f0-9]*) return 64 ;; esac
+            case "$4" in ""|*[!a-f0-9]*) return 64 ;; esac
+            [ "${#3}" -eq 32 ] && [ "${#4}" -eq 64 ] && [ -x "$PYTHON_RUNTIME" ] || return 64
+            _learning_d15_guard=$("$PYTHON_RUNTIME" "$BACKEND_DIR/auto_detect_effective_known.py" \
+                guard-running-learning-d15-shell "$2" "$3" "$4" ${5:+"$5"}) || return 69
+            case "$_learning_d15_guard" in running-learning-d15-shell=*) ;; *) return 69 ;; esac
+            _learning_d15_candidate="${_learning_d15_guard#*=}"
+            case "$_learning_d15_candidate" in ""|*[!a-f0-9]*) return 69 ;; esac
+            [ "${#_learning_d15_candidate}" -eq 64 ] || return 69
+            apply_runtime_clear
+            _learning_d15_release="/var/db/zapret2/shared-work/$3/release"
+            _learning_d15_backup="$BACKUP_ROOT/$(basename "$ACTIVE_DIR")-$3"
+            if [ "$2" = prepare ]; then
+                apply_runtime_activate_prepare "$_learning_d15_release" 1 "$3" "$_learning_d15_candidate" \
+                    >/dev/null 3<&- 4<&- || return 70
+                [ "$APPLY_PHASE:$APPLY_OLD_RUNNING:$APPLY_NEW_RUNNING:$APPLY_IPFW_INSTALLED:$APPLY_NEW" = installed:1:1:0:- ] &&
+                    [ "$APPLY_BACKUP" = "$_learning_d15_backup" ] && [ "$APPLY_OLD" = "$APPLY_BACKUP" ] || return 70
+                printf '%s\n' running-learning-d15=installed
+            else
+                APPLY_PHASE=installed; APPLY_CANDIDATE="$_learning_d15_release"
+                APPLY_BACKUP="$_learning_d15_backup"; APPLY_OLD="$APPLY_BACKUP"
+                APPLY_OLD_RUNNING=1; APPLY_NEW_RUNNING=1; APPLY_NEW=-
+                apply_runtime_restore quiescent >/dev/null 3<&- 4<&- || return 70
+                [ "$APPLY_PHASE" = idle ] || return 70
+                printf '%s\n' running-learning-d15=restored
+            fi
+            ;;
         shared-apply-running-bound-physical)
             case "${4:-}" in
                 --found-prepare-fd=5|--found-prepare-fd=6|--found-prepare-fd=7|--found-prepare-fd=8|\

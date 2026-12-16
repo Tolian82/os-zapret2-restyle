@@ -64,7 +64,7 @@ class PriorRunningToken:
 
 @dataclass(frozen=True)
 class CandidateEngineOnlyToken:
-    """Private rollback-only observation; not a complete RUNNING owner."""
+    """Private engine-only observation before the common supervisor starts."""
     pid: int
     started: str
     argv_sha256: str
@@ -524,7 +524,8 @@ class LockedRunningPredecessor:
 def attest_bound_running_predecessor_under_fd9(
         record: dict, *, preimage: CompletePriorPreimage,
         config_fd: int, config_digest: str,
-        queue_fd: int | None = None) -> LockedRunningPredecessor:
+        queue_fd: int | None = None,
+        learning_cutover: bool = False) -> LockedRunningPredecessor:
     """Recheck the earlier running preimage under the original Config lock.
 
     Private ordinary PREPARED only. Never call the earlier PHP preflight
@@ -548,7 +549,12 @@ def attest_bound_running_predecessor_under_fd9(
         require_lifecycle_lock()
         assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
         store = SharedApplyOperation(DEFAULT_ROOT, owner=0)
-        if (store.read() != record or record.get("phase") != "prepared" or
+        claimed = (learning_cutover is True and record.get("phase") == "activating" and
+                   record.get("running_predecessor", {}).get("schema") == 2)
+        if claimed:
+            from shared_apply_operation import _validate_running_learning_checkpoint
+            _validate_running_learning_checkpoint(record)
+        if (store.read() != record or (not claimed and record.get("phase") != "prepared") or
                 "found" in record or type(record.get("manifest")) is not dict or
                 type(record.get("previous_manifest")) is not dict or
                 type(record.get("previous")) is not dict):
@@ -556,6 +562,13 @@ def attest_bound_running_predecessor_under_fd9(
         detail, prior = record["detail"], record["previous"]
         pin, old_pin = record["manifest"], record["previous_manifest"]
         learning_locked = queue_fd is not None
+        if (type(learning_cutover) is not bool or (learning_cutover and (
+                learning_locked or pin["schema"] != 2 or old_pin["schema"] != 1 or
+                detail["page"] != "strategies" or prior["page"] != "strategies" or
+                detail["changed_fields"] != ["hostlist.mode"] or
+                detail["base"] == detail["candidate"] or
+                type(preimage.resolved_wan_device) is not str))):
+            raise PreviousPhysicalRefused("BOUND_RUNNING_LEARNING_CUTOVER_SCOPE")
         if learning_locked and (type(queue_fd) is not int or queue_fd < 3 or
                 queue_fd in (9, config_fd) or not _prepared_preview_scope(record)):
             raise PreviousPhysicalRefused("BOUND_RUNNING_LEARNING_LOCK_SCOPE")
@@ -608,7 +621,40 @@ def attest_bound_running_predecessor_under_fd9(
             manifest = shared_release_manifest(release)
             if manifest["rule_base"] != 19000 or manifest["rule_max"] not in (19010, 19099):
                 raise PreviousPhysicalRefused("BOUND_RUNNING_KERNEL_SCOPE_INVALID")
-            verify_prior_state(FreeBSDIPFWAdapter(19000, 19099), manifest, manifest)
+            desired = manifest
+            if learning_cutover:
+                # The old image must still be physically intact and both
+                # generations must qualify for the same original transaction.
+                # Never turn an interrupted install into permission to stop.
+                from neutral_schema3_quiescent_preimage import (
+                    _present, _reject_cold_recovery_residue)
+                from neutral_schema3_saved_wan_preimage import _native_wan_locked
+                successor = WORK / detail["id"] / "release"
+                candidate = json.loads(_verify_original_pinned_root(
+                    detail=detail, binding=pin, parent=WORK, owner_uid=0))
+                if (candidate["schema"] != 2 or candidate["generation"] != detail["id"] or
+                        candidate["service"]["enabled"] is not True or
+                        candidate["service"]["target_mode"] != "auto" or
+                        service["target_mode"] not in ("all", "list")):
+                    raise PreviousPhysicalRefused("BOUND_RUNNING_LEARNING_CANDIDATE_SCOPE")
+                _reject_cold_recovery_residue(COMMON_ACTIVE)
+                name = COMMON_ACTIVE.name
+                if any(_present(path) for path in (
+                        COMMON_ACTIVE.parent / ("." + name + ".stage." + detail["id"]),
+                        COMMON_ACTIVE.parent / ("." + name + ".old." + detail["id"]),
+                        COMMON_ACTIVE.with_name("runtime-v2-backups") / (name + "-" + detail["id"]))):
+                    raise PreviousPhysicalRefused("BOUND_RUNNING_LEARNING_ATOMIC_RESIDUE")
+                wan = _native_wan_locked(config_fd)
+                if (wan != preimage.resolved_wan_device or
+                        any(json.loads(_secure_bytes(item / "voice-plan.json", 1048576, 0))
+                            ["capture"]["wan"] != wan for item in (release, successor))):
+                    raise PreviousPhysicalRefused("BOUND_RUNNING_LEARNING_WAN_CHANGED")
+                if _run(subprocess.run, ["/sbin/sysctl", "-n", "net.inet.ip.fw.default_to_accept"]) != "1\n":
+                    raise PreviousPhysicalRefused("BOUND_RUNNING_LEARNING_IPFW_POLICY")
+                desired = shared_release_manifest(successor)
+                if (desired["rule_base"], desired["rule_max"]) != (19000, 19099):
+                    raise PreviousPhysicalRefused("BOUND_RUNNING_LEARNING_KERNEL_SCOPE")
+            verify_prior_state(FreeBSDIPFWAdapter(19000, 19099), manifest, desired)
             epoch_sha = None
             if learning:
                 proof, epoch_sha = attest_prepared_ordinary_learning_predecessor(record, config_fd)
@@ -717,10 +763,19 @@ def _attest_running_cutover_producer_locked(record: dict, *, config_fd: int,
 
     if not _running_bound_page_scope(record) or type(detached_learning) is not bool:
         raise PreviousPhysicalRefused("RUNNING_CUTOVER_IDLE_PAGE_SCOPE")
-    if detached_learning:
-        # Only the read-only, PREPARED inert-to-learning observation may
-        # project this marker. No durable RUNNING marker or old recovery
-        # route is allowed to interpret a schema2 successor as schema1.
+    claimed = (detached_learning and record.get("phase") == "activating" and
+               type(record.get("running_predecessor")) is dict and
+               record["running_predecessor"].get("schema") == 2)
+    expected_producer = None
+    if claimed:
+        from shared_apply_operation import _validate_running_learning_checkpoint
+        _validate_running_learning_checkpoint(record)
+        expected_producer = record["running_predecessor"]["producer"]
+        rows = expected_producer["rows"]
+        marker = None if rows is None else _running_idle_producer_digest(tuple(tuple(row) for row in rows))
+    elif detached_learning:
+        # Only PREPARED can use the earlier projected idle observation.
+        # ACTIVATING must use the actual durable marker and exact inodes.
         detail, prior = record["detail"], record["previous"]
         if (record.get("phase") != "prepared" or "found" in record or
                 record.get("manifest", {}).get("schema") != 2 or
@@ -732,7 +787,14 @@ def _attest_running_cutover_producer_locked(record: dict, *, config_fd: int,
                 type(record.get("running_predecessor")) is not dict or
                 set(record["running_predecessor"]) - {"idle_producer_sha256"}):
             raise PreviousPhysicalRefused("RUNNING_LEARNING_IDLE_PREPARED_SCOPE")
-    marker = record["running_predecessor"].get("idle_producer_sha256")
+    if not claimed:
+        marker = record["running_predecessor"].get("idle_producer_sha256")
+
+    def checked(layout, rows):
+        if claimed and json.loads(json.dumps({"layout": layout, "rows": rows})) != expected_producer:
+            raise PreviousPhysicalRefused("RUNNING_LEARNING_CLAIM_PRODUCER_CHANGED")
+        return DetachedLearningProducerPreimage(layout, rows)
+
     if marker is None:
         if queue_fd is not None:
             raise PreviousPhysicalRefused("RUNNING_CUTOVER_IDLE_QUEUE_SCOPE")
@@ -741,7 +803,7 @@ def _attest_running_cutover_producer_locked(record: dict, *, config_fd: int,
         if detached_learning:
             if _learning_producer_layout(PRODUCER_ROOT, None) != layout:
                 raise PreviousPhysicalRefused("RUNNING_LEARNING_PRODUCER_LAYOUT_CHANGED")
-            return DetachedLearningProducerPreimage(layout, None)
+            return checked(layout, None)
         return None
     if (type(marker) is not str or not DIGEST.fullmatch(marker) or
             type(queue_fd) is not int or queue_fd < 3 or queue_fd in (9, config_fd) or
@@ -759,8 +821,244 @@ def _attest_running_cutover_producer_locked(record: dict, *, config_fd: int,
         if detached_learning:
             if _learning_producer_layout(PRODUCER_ROOT, queue_fd) != layout:
                 raise PreviousPhysicalRefused("RUNNING_LEARNING_PRODUCER_LAYOUT_CHANGED")
-            return DetachedLearningProducerPreimage(layout, idle)
+            return checked(layout, idle)
         return idle
+
+
+def observe_running_learning_history_locked(record: dict, queue_fd: int | None) -> tuple:
+    """Use only the original history reader and already borrowed P2a."""
+    from auto_detect_epoch_receipts import EpochReceipts
+    from auto_detect_learning_gc import observe_completed_learning_history
+    from auto_detect_post_drop import _original_epoch_queue
+    from neutral_schema3_quiescent_preimage import PRODUCER_ROOT, EPOCH_ROOT
+
+    exclude = (record["detail"]["id"], record["previous"]["id"])
+    if queue_fd is None:
+        return observe_completed_learning_history(
+            EpochReceipts(EPOCH_ROOT, owner_uid=0), None, exclude=exclude)
+    queue, receipts = _original_epoch_queue()
+    if queue.root != PRODUCER_ROOT or queue.uid != 0 or receipts.root != EPOCH_ROOT:
+        raise PreviousPhysicalRefused("RUNNING_LEARNING_HISTORY_SCOPE")
+    with queue.inherited_exclusive(queue_fd):
+        return observe_completed_learning_history(receipts, queue, exclude=exclude)
+
+
+def _learning_child_digest(result: tuple) -> str:
+    child, executable = result
+    if type(child) is not CandidateEngineOnlyToken or type(executable) is not tuple or not executable:
+        raise PreviousPhysicalRefused("RUNNING_LEARNING_D16_CHILD_SCOPE")
+    return sha256(json.dumps((child.pid, child.started, child.argv_sha256, executable),
+        ensure_ascii=True, separators=(",", ":"), allow_nan=False).encode("ascii")).hexdigest()
+
+
+def attest_running_learning_install_locked(record: dict, *, config_fd: int,
+                                            witness: str, stage: str,
+                                            queue_fd: int | None = None):
+    """D15 and private D16 pretraffic: old, quiescent, or restored image.
+
+    No producer creation or launch authority. Old kernel and completed
+    epochs remain intact. A live D16 requires a single unsupervised engine
+    and the same zero-byte seed. All later physical stages stay fenced.
+    """
+    from auto_detect_original_lock_handoff import CONFIG_PATH, assert_inherited_config_fd
+    from auto_detect_minute import inspect_inert_release
+    from auto_detect_origin_map import verify_learning_promotion
+    from neutral_root_stage import verify_original_operation_pins, _verify_original_pinned_root
+    from neutral_schema3_quiescent_preimage import (
+        _cold_recovery_trees, _reject_cold_recovery_residue, _present, _zero_processes, DAEMON_PID)
+    from neutral_schema3_saved_wan_preimage import _native_wan_locked
+    from neutral_shared_apply_source_gate import _s10_native_bound_engine_readback
+    from shared_apply_operation import (_validate_record, _validate_running_learning_checkpoint,
+        _config_observation_witness, _running_learning_prepared_pin)
+    from voice_ipfw_adapter import FreeBSDIPFWAdapter, shared_release_manifest
+    from voice_firewall_transaction import verify_prior_state
+
+    if (not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
+            type(config_fd) is not int or config_fd != 4 or
+            (queue_fd is not None and (type(queue_fd) is not int or queue_fd != 3)) or
+            type(record) is not dict or record.get("phase") != "activating" or
+            record.get("running_predecessor", {}).get("schema") != 2 or
+            stage not in ("before", "prelaunch", "restored", "d16-claim",
+                          "d16-pretraffic", "d16-seeded", "d16-live", "d16-cleaned",
+                          "bootstrap-ready", "bootstrap-pristine")):
+        raise PreviousPhysicalRefused("RUNNING_LEARNING_D15_SCOPE")
+    require_lifecycle_lock()
+    assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
+    _validate_record(record)
+    _validate_running_learning_checkpoint(record)
+    store = SharedApplyOperation(DEFAULT_ROOT, owner=0)
+    detail, prior = record["detail"], record["previous"]
+    pin, old_pin = record["manifest"], record["previous_manifest"]
+    marker = record["running_predecessor"]
+    d16 = marker.get("d16", {}).get("state")
+    allowed = {None: ("before", "prelaunch", "restored"),
+               "claimed": ("d16-claim", "d16-pretraffic", "d16-seeded"),
+               "seeded": ("d16-seeded",), "launching": ("d16-seeded", "d16-live"),
+               "launched": ("d16-live",), "stopping": ("d16-live", "d16-seeded"),
+               "drained": ("d16-seeded",), "cleaning": ("d16-seeded", "d16-cleaned"),
+               "cleaned": ("prelaunch", "restored")}
+    bootstrap = marker.get("bootstrap")
+    if bootstrap is not None:
+        boot_state = bootstrap["state"]
+        boot_stages = {**allowed, None: ("bootstrap-ready",), "cleaned": ("d16-cleaned",)}
+        if ((boot_state == "ready" and (stage not in boot_stages[d16] or queue_fd != 3)) or
+                (boot_state == "closing" and (stage != ("d16-cleaned" if d16 == "cleaned" else "bootstrap-ready") or queue_fd != 3)) or
+                boot_state == "erasing" or
+                (boot_state in ("claimed", "provisioning") and (stage != "bootstrap-pristine" or queue_fd is not None)) or
+                (boot_state in ("cancelled", "closed") and (stage not in ("prelaunch", "restored") or queue_fd is not None))):
+            raise PreviousPhysicalRefused("RUNNING_LEARNING_BOOTSTRAP_STAGE_SCOPE")
+    elif stage not in allowed[d16]:
+        raise PreviousPhysicalRefused("RUNNING_LEARNING_D16_STAGE_SCOPE")
+    installed = stage not in ("before", "restored")
+    old_work, work = WORK / prior["id"], WORK / detail["id"]
+    old_release, release = old_work / "release", work / "release"
+    name = COMMON_ACTIVE.name
+    archived = COMMON_ACTIVE.with_name("runtime-v2-backups") / (name + "-" + detail["id"] + "-aborted-stage")
+
+    def observe():
+        require_lifecycle_lock()
+        assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
+        if store.read() != record:
+            raise PreviousPhysicalRefused("RUNNING_LEARNING_D15_OWNER_CHANGED")
+        verify_original_operation_pins(record=record, parent=WORK, owner_uid=0)
+        old_root, root = (json.loads(_verify_original_pinned_root(
+            detail=row, binding=binding, parent=WORK, owner_uid=0))
+            for row, binding in ((prior, old_pin), (detail, pin)))
+        if (old_root["schema"] != 1 or old_root["generation"] != prior["id"] or
+                root["schema"] != 2 or root["generation"] != detail["id"] or
+                old_root["service"]["enabled"] is not True or root["service"]["enabled"] is not True or
+                old_root["service"]["target_mode"] not in ("all", "list") or
+                root["service"]["target_mode"] != "auto" or
+                inspect_inert_release(old_release, owner_uid=0) != "inactive"):
+            raise PreviousPhysicalRefused("RUNNING_LEARNING_D15_MODE")
+        verify_learning_promotion(work, detail["candidate"])
+        old_seal, seal = verify_seal(old_work, owner=0), verify_seal(work, owner=0)
+        old_sha, new_sha = old_seal["sha256"]["release"], seal["sha256"]["release"]
+        if (old_sha != marker["release_sha256"] or old_sha == new_sha or
+                witness != _config_observation_witness(detail, seal["sha256"]["plan.json"], detail["base"])):
+            raise PreviousPhysicalRefused("RUNNING_LEARNING_D15_CONFIG_OR_SEAL")
+        _reject_cold_recovery_residue(COMMON_ACTIVE)
+        trees = _cold_recovery_trees(COMMON_ACTIVE, detail["id"], old_sha, new_sha,
+            phase="activating", restored=not installed, owner_uid=0)
+        expected = ((new_sha, None, None, old_sha) if installed else
+                    (old_sha, None, None, None))
+        if trees != expected or _present(archived):
+            raise PreviousPhysicalRefused("RUNNING_LEARNING_D15_TREE")
+        if bootstrap is not None:
+            from auto_detect_owner import _observe_managed_config_image
+            from neutral_schema3_quiescent_preimage import PRODUCER_ROOT
+            config_image = _observe_managed_config_image(prior, old_pin, config_fd)
+            parent = PRODUCER_ROOT.parent.lstat()
+            if (config_image[1] != bootstrap["config_raw_sha256"] or
+                    list((parent.st_dev, parent.st_ino, parent.st_mode, parent.st_uid, parent.st_gid)) != bootstrap["parent"]):
+                raise PreviousPhysicalRefused("RUNNING_LEARNING_BOOTSTRAP_CONFIG_OR_PARENT_CHANGED")
+        if bootstrap is not None and bootstrap["state"] == "closed":
+            from neutral_schema3_quiescent_preimage import PRODUCER_ROOT, _safe_empty_directory
+            layout = _learning_producer_layout(PRODUCER_ROOT, None)
+            _safe_empty_directory(PRODUCER_ROOT, 0)
+            history = observe_running_learning_history_locked(record, None)
+            if (json.loads(json.dumps(layout)) != bootstrap["closed_layout"] or
+                    _learning_producer_layout(PRODUCER_ROOT, None) != layout or
+                    json.loads(json.dumps(history)) != marker.get("d16", {}).get("history", marker["history"])):
+                raise PreviousPhysicalRefused("RUNNING_LEARNING_BOOTSTRAP_CLOSED_CHANGED")
+            producer = DetachedLearningProducerPreimage(layout, None)
+        elif bootstrap is not None and bootstrap["state"] in ("ready", "closing") and stage in ("bootstrap-ready", "d16-claim"):
+            from auto_detect_post_drop import _original_epoch_queue
+            from neutral_schema3_quiescent_preimage import PRODUCER_ROOT, EPOCH_ROOT, _verify_idle_producer
+            queue, receipts = _original_epoch_queue()
+            if queue.root != PRODUCER_ROOT or queue.uid != 0 or receipts.root != EPOCH_ROOT:
+                raise PreviousPhysicalRefused("RUNNING_LEARNING_BOOTSTRAP_ORIGINAL_SCOPE")
+            with queue.inherited_exclusive(queue_fd):
+                parent = PRODUCER_ROOT.parent.lstat()
+                layout = _learning_producer_layout(PRODUCER_ROOT, queue_fd)
+                rows = _verify_idle_producer(queue, receipts)
+                producer = DetachedLearningProducerPreimage(layout, rows)
+                if (list((parent.st_dev, parent.st_ino, parent.st_mode, parent.st_uid, parent.st_gid)) != bootstrap["parent"] or
+                        json.loads(json.dumps({"layout": layout, "rows": rows})) != bootstrap["producer"] or
+                        _learning_producer_layout(PRODUCER_ROOT, queue_fd) != layout):
+                    raise PreviousPhysicalRefused("RUNNING_LEARNING_BOOTSTRAP_BASE_CHANGED")
+            history = observe_running_learning_history_locked(record, queue_fd)
+            if json.loads(json.dumps(history)) != marker["history"]:
+                raise PreviousPhysicalRefused("RUNNING_LEARNING_BOOTSTRAP_HISTORY_CHANGED")
+        elif stage in ("d16-pretraffic", "d16-seeded", "d16-live", "d16-cleaned") or d16 == "cleaned":
+            from auto_detect_post_drop import observe_running_learning_d16_producer_locked
+            producer = observe_running_learning_d16_producer_locked(record, queue_fd=queue_fd,
+                stage="cleaned" if d16 == "cleaned" else stage[4:])
+            history = producer.history
+        else:
+            producer = _attest_running_cutover_producer_locked(record, config_fd=config_fd,
+                queue_fd=queue_fd, detached_learning=True)
+            history = observe_running_learning_history_locked(record, queue_fd)
+            if json.loads(json.dumps(history)) != marker["history"]:
+                raise PreviousPhysicalRefused("RUNNING_LEARNING_D15_HISTORY")
+        wan = _native_wan_locked(config_fd)
+        if (not isinstance(wan, str) or any(json.loads(_secure_bytes(item / "voice-plan.json",
+                1048576, 0))["capture"]["wan"] != wan for item in (old_release, release)) or
+                _run(subprocess.run, ["/sbin/sysctl", "-n", "net.inet.ip.fw.default_to_accept"]) != "1\n"):
+            raise PreviousPhysicalRefused("RUNNING_LEARNING_D15_WAN_OR_POLICY")
+        old_manifest, new_manifest = shared_release_manifest(old_release), shared_release_manifest(release)
+        if ((old_manifest["rule_base"], old_manifest["rule_max"]) not in ((19000, 19010), (19000, 19099)) or
+                (new_manifest["rule_base"], new_manifest["rule_max"]) != (19000, 19099)):
+            raise PreviousPhysicalRefused("RUNNING_LEARNING_D15_KERNEL_SCOPE")
+        verify_prior_state(FreeBSDIPFWAdapter(19000, 19099), old_manifest, new_manifest)
+        engine = _s10_native_bound_engine_readback()
+        if stage == "d16-live":
+            process_args = dict(owner_uid=0, child_pidfile=CHILD_PID, monitor_pidfile=MONITOR_PID,
+                                daemon_pidfile=DAEMON_PID)
+            child = _running_native_engine_only(release, **process_args)
+            text = _running_executable_identity(child.pid, engine["engine_sha256"],
+                executable=Path(CHILD_EXEC), runner=subprocess.run)
+            result = (child, text)
+            if (_running_native_engine_only(release, **process_args) != child or
+                    (d16 != "launching" and _learning_child_digest(result) != marker["d16"]["child_sha256"])):
+                raise PreviousPhysicalRefused("RUNNING_LEARNING_D16_CHILD_CHANGED")
+        elif installed:
+            _zero_processes((CHILD_PID, MONITOR_PID, DAEMON_PID))
+            result = RunningBoundCutoverReceipt(detail["id"], pin["root_sha256"], detail["base"],
+                new_sha, old_sha, True, None, None, "native-managed-kernel-prior-quiescent")
+        else:
+            running = _running_native(old_release, owner_uid=0, child_pidfile=CHILD_PID, monitor_pidfile=MONITOR_PID)
+            executable = _running_executable_identity(running.pid, engine["engine_sha256"],
+                executable=Path(CHILD_EXEC), runner=subprocess.run)
+            result = LockedRunningPredecessor(detail["id"], prior["id"], old_pin["root_sha256"],
+                detail["base"], old_sha, running, None, executable_identity=executable)
+            if stage == "before":
+                # Pure canonical serialization, not a projected native owner.
+                original = {key: value for key, value in record.items() if key != "running_predecessor"}
+                actual = _running_learning_prepared_pin({**original, "phase": "prepared"},
+                    LockedRunningLearningPreimage(result, producer), history)
+                if {**actual, "state": "running-learning-activating"} != marker:
+                    raise PreviousPhysicalRefused("RUNNING_LEARNING_D15_PREIMAGE")
+            if _running_native(old_release, owner_uid=0, child_pidfile=CHILD_PID,
+                               monitor_pidfile=MONITOR_PID) != running:
+                raise PreviousPhysicalRefused("RUNNING_LEARNING_D15_PROCESS_CHANGED")
+        require_lifecycle_lock()
+        assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
+        if (store.read() != record or _s10_native_bound_engine_readback() != engine or
+                (bootstrap is not None and _observe_managed_config_image(prior, old_pin, config_fd) != config_image)):
+            raise PreviousPhysicalRefused("RUNNING_LEARNING_D15_WITNESS_CHANGED")
+        return result, producer, history, wan, engine
+
+    first = observe()
+    if observe() != first:
+        raise PreviousPhysicalRefused("RUNNING_LEARNING_D15_WITNESS_CHANGED")
+    return first if stage.startswith(("d16-", "bootstrap-")) else first[0]
+
+
+def native_guard_running_learning_install_shell_locked(operation: str, witness: str, action: str,
+                                                        *, config_fd: int = 4,
+                                                        queue_fd: int | None = None) -> str:
+    """Guard the existing private shell D15 functions with the actual WAL."""
+    from shared_apply_operation import OP_ID, DIGEST
+    if (type(operation) is not str or not OP_ID.fullmatch(operation) or
+            type(witness) is not str or not DIGEST.fullmatch(witness) or action not in ("prepare", "restore")):
+        raise PreviousPhysicalRefused("RUNNING_LEARNING_D15_SHELL_SCOPE")
+    record = SharedApplyOperation(DEFAULT_ROOT, owner=0).read()
+    if type(record) is not dict or record.get("detail", {}).get("id") != operation:
+        raise PreviousPhysicalRefused("RUNNING_LEARNING_D15_SHELL_OWNER")
+    attest_running_learning_install_locked(record, config_fd=config_fd, witness=witness,
+        stage="before" if action == "prepare" else "prelaunch", queue_fd=queue_fd)
+    return record["detail"]["candidate"]
 
 
 def attest_running_bound_cutover_locked(record: dict, *, config_fd: int,
@@ -830,6 +1128,7 @@ def _observe_running_bound_cutover_locked(record: dict, *, config_fd: int,
             type(config_fd) is not int or config_fd < 3 or config_fd == 9 or
             type(record) is not dict or
             ("running_predecessor" in record) != (not found_prepared) or
+            (not found_prepared and record["running_predecessor"].get("schema") != 1) or
             type(found_prelaunch) is not bool or ("found" in record) != found_prelaunch or
             (found_prelaunch and stage not in ("prepared", "prelaunch", "rollback-intact",
                                                "rollback-quiescent", "rollback-restored", "staged", "rollback-candidate",

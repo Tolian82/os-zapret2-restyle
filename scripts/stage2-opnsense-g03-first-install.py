@@ -294,6 +294,35 @@ def five_hostlist_start_drafts_self_test():
     print("PASS_FIVE_HOSTLIST_START_DISTINCT_CANONICAL_ROOTS")
 
 
+def five_hostlist_config_evidence(expected, actual):
+    """Fixed, independent comparisons only. Never log XML keys, values or digests."""
+    def image(node, *, values=True, attributes=True, ordered=True):
+        if node is None:
+            return None
+        children = list(node)
+        text = node.text or ""
+        content = "" if not values or (children and not text.strip()) else text
+        rows = [(image(child, values=values, attributes=attributes, ordered=ordered),
+                 (child.tail or "").strip() if values else "") for child in children]
+        return (node.tag, tuple(sorted(node.attrib.items())) if attributes else (),
+                content, tuple(rows if ordered else sorted(rows)))
+
+    present = actual is not None and expected is not None
+    def same(**options):
+        return present and image(actual, **options) == image(expected, **options)
+    return {
+        "config_matches": same(),
+        "structure_matches": same(values=False, attributes=False),
+        "values_and_order_match": same(attributes=False),
+        "attributes_and_order_match": same(values=False),
+        "unordered_match": same(ordered=False),
+        "enabled_matches": present and expected.findtext("./general/enabled") in ("0","1") and
+                           actual.findtext("./general/enabled") == expected.findtext("./general/enabled"),
+        "general_matches": present and image(expected.find("./general")) == image(actual.find("./general")),
+        "hostlist_matches": present and image(expected.find("./hostlist")) == image(actual.find("./hostlist")),
+    }
+
+
 def five_hostlist_start_lineage_evidence(before, record, plan, snapshot, physical_shared,
                                         expected_shared, *, enabled):
     """Fixed comparisons, not a second Config or Found commit authority."""
@@ -321,6 +350,33 @@ def five_hostlist_start_lineage_self_test():
     from copy import deepcopy
 
     class StartLineage(unittest.TestCase):
+        def test_config_comparison_stays_strict(self):
+            expected = ET.fromstring("<Zapret ver='1'><general><enabled>1</enabled></general>"
+                                     "<hostlist>private.example</hostlist></Zapret>")
+            for fault, hint in (("indent", "config_matches"), ("attribute","values_and_order_match"),
+                                ("order","unordered_match"), ("leaf","attributes_and_order_match"),
+                                ("off","structure_matches"), ("missing",None)):
+                current = deepcopy(expected)
+                if fault == "indent":
+                    ET.indent(current)
+                elif fault == "attribute":
+                    current.set("ver","2")
+                elif fault == "order":
+                    current[:] = reversed(list(current))
+                elif fault == "leaf":
+                    current.find("./hostlist").text += " "
+                elif fault == "off":
+                    current.find("./general/enabled").text = "0"
+                else:
+                    current = None
+                evidence = five_hostlist_config_evidence(expected, current)
+                self.assertEqual(evidence["config_matches"], fault == "indent")
+                self.assertEqual(evidence["enabled_matches"], fault not in ("off","missing"))
+                if hint:
+                    self.assertTrue(evidence[hint])
+                self.assertTrue(all(type(v) is bool for v in evidence.values()))
+                self.assertNotIn("private", json.dumps(evidence))
+
         def test_fixed_comparisons(self):
             previous = {"detail": {"id": "private-old", "candidate": "private-base"}}
             current = {"phase": "committed", "detail": {"id": "private-new",
@@ -672,10 +728,22 @@ def five_hostlist_native_apply(config_path: Path):
         snapshot = read()
         before = journal.read_bytes()
         reply = apply({"general": {"enabled": enabled}}, snapshot, {})
-        need(reply.get("result") == "saved" and reply.get("applied") is True and
-             saved_enabled() == enabled and read()["editors"] == snapshot["editors"] and
-             status()["service"] == ("started" if enabled == "1" else "stopped"),
-             label + "_NOT_SAVED_OR_EDITORS_CHANGED")
+        # Do not short circuit independent readbacks on a failed HTTPS receipt.
+        checks = {"reply_saved": reply.get("result") == "saved",
+                  "reply_applied": reply.get("applied") is True}
+        for name, observe in (
+            ("saved_enabled", lambda: saved_enabled() == enabled),
+            ("editors", lambda: read()["editors"] == snapshot["editors"]),
+            ("service", lambda: status()["service"] == ("started" if enabled == "1" else "stopped")),
+        ):
+            try:
+                checks[name] = observe()
+            except (Refusal, OSError, ValueError, RuntimeError, TypeError, KeyError, ET.ParseError,
+                    subprocess.SubprocessError):
+                checks[name] = None
+        if not all(checks.values()):
+            print(label + "_POSTCONDITIONS=" + json.dumps(checks, sort_keys=True), flush=True)
+            raise Refusal(label + "_NOT_SAVED_OR_EDITORS_CHANGED")
         committed_new(before, label)
         await_stable_owner(label, running=(enabled == "1"))
 
@@ -734,15 +802,6 @@ def five_hostlist_native_apply(config_path: Path):
     # Combine the explicit OFF -> ON Config change and changed Found in
     # ONE genuine HTTPS request. Do not separately enable, then edit Found:
     # that would leave the joined START + Config save route unqualified.
-    def plugin_xml_image(node):
-        # Ignore XML indentation between elements, not saved leaf values.
-        children = list(node)
-        text = node.text or ""
-        return (node.tag, tuple(sorted(node.attrib.items())),
-                "" if children and not text.strip() else text,
-                tuple((plugin_xml_image(child), (child.tail or "").strip())
-                      for child in children))
-
     expected_plugin = ET.fromstring(config_path.read_bytes()).find("./OPNsense/Zapret")
     need(expected_plugin is not None, "FIVE_HOSTLIST_COMBINED_MODEL_MISSING")
     enabled_node = expected_plugin.find("./general/enabled")
@@ -759,53 +818,63 @@ def five_hostlist_native_apply(config_path: Path):
     combined_plugin = ET.fromstring(config_path.read_bytes()).find("./OPNsense/Zapret")
     combined_readback = read()
     combined_editors = combined_readback["editors"]
+    config_evidence = five_hostlist_config_evidence(expected_plugin, combined_plugin)
     combined_evidence = five_hostlist_start_postconditions(combined_reply,
-        config_matches=(combined_plugin is not None and
-                        plugin_xml_image(combined_plugin) == plugin_xml_image(expected_plugin)),
+        config_matches=config_evidence["config_matches"],
         previous_editors=combined_snapshot["editors"], actual_editors=combined_editors,
         expected_shared=combined_expected, service_state=status()["service"],
         native_status_rc=run([str(service), "status"]).returncode)
     if not all(combined_evidence.values()):
         print("FIVE_HOSTLIST_COMBINED_ON_FOUND_POSTCONDITIONS=" + json.dumps(
             combined_evidence, sort_keys=True), flush=True)
+        print("FIVE_HOSTLIST_COMBINED_CONFIG=" + json.dumps(config_evidence, sort_keys=True), flush=True)
         # Diagnostic only, after refusal. Bind the plan and physical shared
         # file to the already-read WAL/API observations; never replay Apply.
+        stage = "backend-import"
+        sys.path.insert(0, str(LAUNCHER.parent / "backend"))
+        old_bytecode = sys.dont_write_bytecode
+        sys.dont_write_bytecode = True
         try:
-            sys.path.insert(0, str(LAUNCHER.parent / "backend"))
-            old_bytecode = sys.dont_write_bytecode
-            sys.dont_write_bytecode = True
-            try:
-                from neutral_shared_apply_source_gate import _read
-                from shared_apply_operation import _validate_record
-                from shared_apply_seal import _stat
-            finally:
-                sys.dont_write_bytecode = old_bytecode
-                sys.path.pop(0)
+            from neutral_shared_apply_source_gate import _read
+            from shared_apply_operation import _validate_record
+            from shared_apply_seal import _stat
+            stage = "wal"
             observed = _read(journal, 0, 4 * 1024 * 1024)
             record = _validate_record(json.loads(observed))
             operation = record["detail"]["id"]
             need(re.fullmatch(r"[a-f0-9]{32}", operation) is not None and
                  record["phase"] == "committed", "FIVE_HOSTLIST_LINEAGE_NOT_TERMINAL")
+            stage = "work"
             work = Path("/var/db/zapret2/shared-work") / operation
             _stat(work.parent, 0, directory=True)
             _stat(work, 0, directory=True)
+            stage = "seal"
             seal = _read(work / "bundle-seal.json", 0, 1024)
+            stage = "plan"
             plan = _read(work / "plan.json", 0, 4 * 1024 * 1024)
+            stage = "seal-comparison"
             sealed = json.loads(seal)
             need(hashlib.sha256(seal).hexdigest() == record["manifest"]["seal_sha256"] and
                  sealed["id"] == operation and
                  sealed["sha256"]["plan.json"] == hashlib.sha256(plan).hexdigest(),
                  "FIVE_HOSTLIST_LINEAGE_SEAL_CHANGED")
+            stage = "shared-file"
             shared = _read(ROOT / "ipset/auto-domains.txt", 0, 40960, allow_empty=True)
+            stage = "comparison"
             evidence = five_hostlist_start_lineage_evidence(json.loads(combined_before),
                 record, json.loads(plan), combined_readback, shared, combined_expected,
                 enabled=combined_plugin.findtext("./general/enabled") if combined_plugin is not None else None)
+            stage = "wal-recheck"
             need(_read(journal, 0, 4 * 1024 * 1024) == observed,
                  "FIVE_HOSTLIST_LINEAGE_WAL_CHANGED")
             print("FIVE_HOSTLIST_COMBINED_ON_FOUND_LINEAGE=" + json.dumps(
                 evidence, sort_keys=True), flush=True)
         except (Refusal, OSError, ValueError, RuntimeError, TypeError, KeyError, ImportError):
             print("FIVE_HOSTLIST_COMBINED_ON_FOUND_LINEAGE=DIAGNOSTIC_UNAVAILABLE", flush=True)
+            print("FIVE_HOSTLIST_LINEAGE_STAGE=" + stage, flush=True)
+        finally:
+            sys.dont_write_bytecode = old_bytecode
+            sys.path.pop(0)
     need(all(combined_evidence.values()),
          "FIVE_HOSTLIST_COMBINED_ON_FOUND_NOT_COMMITTED_OR_STARTED")
     committed_new(combined_before, "FIVE_HOSTLIST_COMBINED_ON_FOUND")
