@@ -2,6 +2,12 @@
 """Hard PR/VM fan-out budget: offline, zero-network GitHub policy regression."""
 from pathlib import Path
 import re
+import hashlib
+import json
+import os
+import subprocess
+import sys
+import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -37,6 +43,83 @@ def normalize_revision(contents):
 
 
 class BudgetContracts(unittest.TestCase):
+    def test_pr_signed_curl_cache_producer_and_consumers(self):
+        """Only the existing central successful native build saves PR cache."""
+        workflows = ROOT / '.github/workflows'
+        trusted = "github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository"
+        key = "signed-private-curl-v2-${{ hashFiles('compatibility.json') }}"
+        def extract(path, name):
+            body = (workflows / path).read_text()
+            match = re.search(r'(?ms)^  ' + re.escape(name) + r':\n.*?(?=^  [A-Za-z0-9_-]+:\n|\Z)', body)
+            self.assertIsNotNone(match, (path, name))
+            return match.group(0)
+        central = extract('ci.yml', 'package')
+        targets = {'g03-native-disposable-first-install.yml': ['native-g03'], 'g06-native-fault-rollback.yml': ['native-g06-fault'], 'g06-native-shared-voice.yml': ['native-g06'], 'g08-native-prestart-lab.yml': ['native-g08'], 'g09-native-stage60.yml': ['native-g09'], 'native-owner79-bootstrap.yml': ['native'], 'owner-p0-protected-rescue.yml': ['native'], 'p5b2b-native-preview.yml': ['native'], 'p5c-native-preview.yml': ['native'], 's10-retired-auto-found-native.yml': ['native'], 'stage2-real-native-force-reinstall.yml': ['same-version-reinstall'], 'stage5-native-browser-wan.yml': ['genuine-installed-browser-wan'], 'stage5-native-cross-clean-running.yml': ['build-and-verify-clean-install'], 'stage5-native-running-voice.yml': ['one-native-sha-live-voice'], 'tz6v4-schema3-native-lifecycle.yml': ['native', 'native-stopped-list'], 'tz6v5-s04c-native-inventory.yml': ['cold'], 'tz6v5-s05c1-plain-fd9-native.yml': ['hot']}
+        for path, names in targets.items():
+            for name in names:
+                with self.subTest(path=path, job=name):
+                    body = extract(path, name)
+                    self.assertIn(trusted, body)
+                    self.assertIn('actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25', body)
+                    self.assertIn('key: ' + key, body)
+                    self.assertIn('export ZAPRET2_CURL_CI_CACHE=1', body)
+                    self.assertLess(body.index('actions/cache/restore@'), body.index('vmactions/opnsense-vm@'))
+                    self.assertNotIn('restore-keys:', body)
+                    # No new PR cache publishers on native consumer lanes.
+                    if path != 'tz6v4-schema3-native-lifecycle.yml':
+                        self.assertNotIn('actions/cache/save@', body)
+        self.assertIn('curl_cache_pinned', central)
+        self.assertIn(trusted, central)
+        self.assertIn('actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25', central)
+        self.assertIn('key: ' + key, central)
+        self.assertIn('export ZAPRET2_CURL_CI_CACHE=1', central)
+        self.assertIn('copyback: true', central)
+        self.assertIn('actions/cache/save@caa296126883cff596d87d8935842f9db880ef25', central)
+        self.assertNotIn('restore-keys:', central)
+        self.assertLess(central.index('Verify real native package hook bodies'), central.index('Verify qualified signed curl archive before PR cache save'))
+        self.assertLess(central.index('Verify qualified signed curl archive before PR cache save'), central.index('actions/cache/save@'))
+        self.assertIn("steps.curl-cache.outputs.cache-hit != 'true'", central)
+        self.assertNotIn('always()', central)
+        self.assertNotIn('continue-on-error:', central)
+
+    def test_pr_signed_curl_cache_save_checks_actual_archive_and_build_receipt(self):
+        workflow = (ROOT / '.github/workflows/ci.yml').read_text()
+        match = re.search(r"(?ms)^      - name: Verify qualified signed curl archive before PR cache save\n.*?^          python3 - <<'PY'\n(.*?)^          PY\n", workflow)
+        self.assertIsNotNone(match)
+        import textwrap
+        validator = textwrap.dedent(match.group(1))
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            payload = b'fixture archive'
+            sha = hashlib.sha256(payload).hexdigest()
+            lock = {"selection":"pinned", "source_pkg_sha256":sha, "elf_sha256":"a"*64,
+                    "chrome_profile":"chrome152", "version":"2.3.2", "abi":"FreeBSD:15:amd64"}
+            (base / 'compatibility.json').write_text(json.dumps({'private_curl_impersonate':lock}))
+            (base / 'dist').mkdir()
+            receipt = {"status":"PASS_OFFICIAL_NATIVE_BUILD_SOURCE_ONLY", "project_sha":"b"*40,
+                       "private_release_source_lock_verified":True, "private_signed_source_sha256":sha,
+                       "private_elf_sha256":lock['elf_sha256'], "private_chrome_profile":lock['chrome_profile'],
+                       "private_source_version":lock['version'], "target_abi":lock['abi']}
+            rp = base / 'dist/native-build-evidence.json'
+            rp.write_text(json.dumps(receipt))
+            cache = base / '.ci-private-curl-cache/All'
+            cache.mkdir(parents=True)
+            archive = cache / 'curl-impersonate-2.3.2.pkg'
+            archive.write_bytes(payload)
+            env = dict(os.environ, EXPECTED_HEAD='b'*40)
+            def run(ok):
+                out = subprocess.run([sys.executable, '-c', validator], cwd=td, env=env,
+                                     capture_output=True, text=True, timeout=5)
+                self.assertEqual(out.returncode == 0, ok, out.stdout+out.stderr)
+            run(True)
+            archive.write_bytes(b'changed'); run(False)
+            archive.write_bytes(payload)
+            (cache / 'extra').write_bytes(b'extra'); run(False); (cache / 'extra').unlink()
+            (cache / 'alias').symlink_to(archive); run(False); (cache / 'alias').unlink()
+            receipt['project_sha'] = 'c'*40; rp.write_text(json.dumps(receipt)); run(False)
+            receipt['project_sha'] = 'b'*40; receipt['private_release_source_lock_verified'] = False
+            rp.write_text(json.dumps(receipt)); run(False)
+
     def test_docs_only_pr_and_main_skip_external_stage0_inventory(self):
         workflow = (ROOT / '.github/workflows/ci.yml').read_text(encoding='utf-8')
         match = re.search(r'(?ms)^  stage0-source-audit:\n(.*?)(?=^  [a-z][\w-]+:\n|\Z)', workflow)

@@ -1885,6 +1885,19 @@ jobs:
           fi
 
           echo "version=${FULL_VERSION}" >> "${GITHUB_OUTPUT}"
+          if jq -e '.private_curl_impersonate.selection == "pinned"' compatibility.json >/dev/null; then
+            echo "curl_cache_pinned=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "curl_cache_pinned=false" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - name: Restore exact signed curl archive cache
+        if: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && steps.version.outputs.curl_cache_pinned == 'true' }}
+        id: curl-cache
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25
+        with:
+          path: .ci-private-curl-cache
+          key: signed-private-curl-v2-${{ hashFiles('compatibility.json') }}
 
       - name: Build package inside qualified OPNsense 26.7 VM
         uses: vmactions/opnsense-vm@abaa977e3dbc77a0d1eeed4d82c8d9914b018235
@@ -1921,6 +1934,7 @@ jobs:
             sh scripts/test-voice-atomic-rollback-preflight.sh
             /usr/local/bin/python3 scripts/test-ipset-policy.py
             /usr/local/bin/python3 scripts/test-voice-targets-integration.py
+            if [ '${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && steps.version.outputs.curl_cache_pinned == 'true' }}' = true ]; then export ZAPRET2_CURL_CI_CACHE=1; fi
             ZAPRET2_CURL_SIGNED_DISCOVERY=1 GITHUB_ACTIONS=true ZAPRET2_STAGE0_DISPOSABLE_OFFICIAL_MK=1 ZAPRET2_NATIVE_BUILD_CI=1 ZAPRET2_NATIVE_PROJECT_SHA="${{ github.event.pull_request.head.sha || github.sha }}" ZAPRET2_STAGE0_PROJECT_SHA="${{ github.event.pull_request.head.sha || github.sha }}" sh scripts/build-pkg.sh
 
       - name: Inspect native OPNsense 26.7 package
@@ -2005,6 +2019,47 @@ jobs:
         run: |
           set -eu
           python3 scripts/test-native-package-hook-regression.py dist/*.pkg
+
+      - name: Verify qualified signed curl archive before PR cache save
+        if: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && steps.version.outputs.curl_cache_pinned == 'true' && steps.curl-cache.outputs.cache-hit != 'true' }}
+        env:
+          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -eu
+          python3 - <<'PY'
+          import hashlib, json, os, re
+          from pathlib import Path
+          lock = json.loads(Path("compatibility.json").read_text())["private_curl_impersonate"]
+          receipt = json.loads(Path("dist/native-build-evidence.json").read_text())
+          assert lock["selection"] == "pinned"
+          assert receipt["status"] == "PASS_OFFICIAL_NATIVE_BUILD_SOURCE_ONLY"
+          assert receipt["project_sha"] == os.environ["EXPECTED_HEAD"]
+          assert receipt["private_release_source_lock_verified"] is True
+          for actual, expected in (
+              ("private_signed_source_sha256", "source_pkg_sha256"),
+              ("private_elf_sha256", "elf_sha256"),
+              ("private_chrome_profile", "chrome_profile"),
+              ("private_source_version", "version"),
+              ("target_abi", "abi"),
+          ):
+              assert receipt[actual] == lock[expected]
+          cache = Path(".ci-private-curl-cache")
+          assert cache.is_dir() and not cache.is_symlink()
+          entries = list(cache.rglob("*"))
+          assert all(not e.is_symlink() and (e.is_dir() or e.is_file()) for e in entries)
+          files = [e for e in entries if e.is_file()]
+          assert len(files) == 1
+          archive = files[0]
+          assert re.fullmatch(r"([0-9A-Za-z_][0-9A-Za-z._,+~$-]*/)*curl-impersonate-[0-9A-Za-z._,+~$-]+\.pkg", archive.relative_to(cache).as_posix())
+          assert hashlib.sha256(archive.read_bytes()).hexdigest() == lock["source_pkg_sha256"]
+          print("SIGNED_PRIVATE_CURL_PR_CACHE=QUALIFIED")
+          PY
+      - name: Save qualified signed curl archive cache
+        if: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && steps.version.outputs.curl_cache_pinned == 'true' && steps.curl-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25
+        with:
+          path: .ci-private-curl-cache
+          key: ${{ steps.curl-cache.outputs.cache-primary-key }}
 
       - name: Upload package artifact
         uses: actions/upload-artifact@v7
