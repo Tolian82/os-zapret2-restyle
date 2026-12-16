@@ -119,5 +119,71 @@ class NativePackageHookContracts(unittest.TestCase):
         self.assertNotIn('["pkg", "upgrade"', src)
 
 
+class HistoricalInitialInstallContracts(unittest.TestCase):
+    def setUp(self):
+        import contextlib
+        import io
+        import subprocess
+        from unittest.mock import Mock
+        spec = importlib.util.spec_from_file_location(
+            "owner79_fixture", HERE / "stage5-native-owner79-bootstrap.py")
+        self.fixture = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.fixture)
+        run_patch = patch.object(self.fixture, "run", Mock())
+        self.run = run_patch.start()
+        self.addCleanup(run_patch.stop)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        path_patch = patch.object(self.fixture, "SERVICE", Path(tmp.name) / "service.sh")
+        self.path = path_patch.start()
+        self.addCleanup(path_patch.stop)
+        self.stdout = io.StringIO()
+        self.redirect = contextlib.redirect_stdout(self.stdout)
+        self.redirect.__enter__()
+        self.addCleanup(self.redirect.__exit__, None, None, None)
+        self.result = subprocess.CompletedProcess
+
+    def reply(self, rc=0, out="", err=""):
+        return self.result([], rc, out, err)
+
+    def check_refusal(self, result, replies, reason):
+        self.run.side_effect = replies
+        with self.assertRaisesRegex(RuntimeError, "PUBLISHED_79_NATIVE_INITIAL_INSTALL_FAILED"):
+            self.fixture.verify_initial_install(result)
+        data = json.loads(self.stdout.getvalue().split("NATIVE_79_INITIAL_INSTALL_GATE=")[-1])
+        self.assertEqual(data["reason"], reason)
+        self.assertNotIn("SECRET", self.stdout.getvalue())
+        self.assertEqual(self.run.call_count, len(replies))
+        self.run.reset_mock()
+        self.stdout.seek(0)
+        self.stdout.truncate(0)
+        return data
+
+    def test_pkg_add_failure_stops_without_probes(self):
+        data = self.check_refusal(self.reply(1, "SECRET", "POST-INSTALL script failed SECRET"), [], "pkg-add")
+        self.assertEqual(data["pkg_add_rc"], 1)
+        self.assertTrue(data["hook_failure_marker"])
+        self.assertIsNone(data["pkgdb_query_rc"])
+
+    def test_version_and_status_refusals_do_not_advance(self):
+        for replies, reason in (([OSError("SECRET")], "pkgdb-probe-error"),
+                                ([self.reply(1, "SECRET")], "pkgdb-query"),
+                                ([self.reply(0, "SECRET")], "pkgdb-version"),
+                                ([self.reply(0, "0.6.5_79\n"), self.reply(0, "SECRET")], "not-stopped"),
+                                ([self.reply(0, "0.6.5_79\n"), OSError("SECRET")], "status-probe-error")):
+            with self.subTest(reason=reason):
+                self.check_refusal(self.reply(), replies, reason)
+
+    def test_exact_stopped_historical_owner_and_future_helper(self):
+        replies = [self.reply(0, "0.6.5_79\n"), self.reply(1)]
+        self.run.side_effect = replies
+        self.fixture.verify_initial_install(self.reply())
+        self.assertEqual(self.run.call_count, 2)
+        self.assertEqual(self.stdout.getvalue(), "")
+        self.run.reset_mock()
+        (self.path.parent / "protected_pkg_update.py").touch()
+        self.check_refusal(self.reply(), replies, "future-helper-present")
+
+
 if __name__ == "__main__":
     unittest.main()

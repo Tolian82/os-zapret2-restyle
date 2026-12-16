@@ -55,6 +55,47 @@ def version():
     return result.stdout.strip()
 
 
+def verify_initial_install(installed):
+    """Keep the original short-circuit gate; expose only bounded evidence."""
+    evidence = {
+        "pkg_add_rc": installed.returncode,
+        "pkgdb_query_rc": None,
+        "exact_version": None,
+        "status_rc": None,
+        "future_helper_absent": None,
+        "hook_failure_marker": any(marker in (installed.stdout + "\n" + installed.stderr)
+            for marker in ("PRE-INSTALL script failed", "POST-INSTALL script failed",
+                           "PRE-DEINSTALL script failed", "POST-DEINSTALL script failed")),
+    }
+
+    def refuse(reason):
+        evidence["reason"] = reason
+        print("NATIVE_79_INITIAL_INSTALL_GATE=" + json.dumps(evidence, sort_keys=True), flush=True)
+        raise RuntimeError("PUBLISHED_79_NATIVE_INITIAL_INSTALL_FAILED")
+
+    if installed.returncode != 0:
+        refuse("pkg-add")
+    try:
+        query = run(["pkg", "query", "%v", NAME])
+    except (OSError, subprocess.TimeoutExpired):
+        refuse("pkgdb-probe-error")
+    evidence["pkgdb_query_rc"] = query.returncode
+    if query.returncode != 0:
+        refuse("pkgdb-query")
+    evidence["exact_version"] = query.stdout.strip() == "0.6.5_79"
+    if not evidence["exact_version"]:
+        refuse("pkgdb-version")
+    try:
+        evidence["status_rc"] = run([str(SERVICE), "status"]).returncode
+    except (OSError, subprocess.TimeoutExpired):
+        refuse("status-probe-error")
+    if evidence["status_rc"] != 1:
+        refuse("not-stopped")
+    evidence["future_helper_absent"] = not (SERVICE.parent / "protected_pkg_update.py").exists()
+    if not evidence["future_helper_absent"]:
+        refuse("future-helper-present")
+
+
 def manifest(path):
     cmd = run(["/usr/bin/tar", "-xOf", str(path), "+MANIFEST"], timeout=50)
     need(cmd.returncode == 0, "MANIFEST_UNAVAILABLE")
@@ -158,10 +199,7 @@ def main():
          "PUBLISHED_79_BYTES_OR_ABI_REFUSED")
     installed = run(["/usr/sbin/pkg", "-o", "REPO_AUTOUPDATE=false",
                      "add", "-f", str(old)], timeout=180)
-    need(installed.returncode == 0 and version() == "0.6.5_79" and
-         run([str(SERVICE), "status"]).returncode == 1 and
-         not (SERVICE.parent / "protected_pkg_update.py").exists(),
-         "PUBLISHED_79_NATIVE_INITIAL_INSTALL_FAILED")
+    verify_initial_install(installed)
 
     witness = load_script("p5b2b-native-witness.py", "published79_native_wan")
     bridge = load_script("test-own70-native-package-handoff.py",

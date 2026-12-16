@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -132,12 +133,40 @@ def prepare_published_dependencies(manifests):
     deps = published_dependency_origins(manifests)
     missing = [name for name in sorted(deps)
                if not installed_dependency(name, deps[name])]
-    for name in missing:
-        candidate = command(["/usr/sbin/pkg", "rquery", "-r", "OPNsense",
-                             "%n|%o", name], timeout=30, allowed=(0, 1))
-        need(candidate.returncode == 0 and not candidate.stderr.strip() and
-             candidate.stdout.strip() == name + "|" + deps[name],
-             "G11_OFFICIAL_DEP_PROVIDER_REFUSED:" + name)
+    if missing:
+        # Reuse the production builder's qualified official catalog parser.
+        # The guest has already refreshed its native catalogs. Do not fetch
+        # another catalog implicitly, consult a foreign repository, substitute
+        # a differently named provider or modify either immutable archive.
+        def refused(name, reason):
+            raise Refusal("G11_OFFICIAL_DEP_PROVIDER_REFUSED:" + name + ":class=" + reason)
+        candidate = command(["/usr/sbin/pkg", "-o", "REPO_AUTOUPDATE=false",
+                             "rquery", "-r", "OPNsense", "%n|%o|%v"],
+                            timeout=50, allowed=(0, 1))
+        if candidate.returncode != 0 or candidate.stderr.strip():
+            refused(missing[0], "CATALOG_QUERY_REFUSED")
+        spec = importlib.util.spec_from_file_location(
+            "g11_native_provider", ROOT / "scripts/stage2-opnsense-native-provider-preflight.py")
+        provider = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(provider)
+        try:
+            catalog = provider.parse_catalog(candidate.stdout)
+        except provider.Refusal:
+            refused(missing[0], "CATALOG_INVALID")
+        # Only bounded public provider facts and a catalog digest; never
+        # print arbitrary pkg output or the complete catalog.
+        observed = {name: ("EXACT" if name in catalog and catalog[name]["origin"] == deps[name]
+                           else "ORIGIN_MISMATCH" if name in catalog
+                           else "ORIGIN_OTHER_NAME" if any(
+                               row["origin"] == deps[name] for row in catalog.values())
+                           else "NAME_ABSENT") for name in missing}
+        print("G11_OFFICIAL_DEP_CATALOG=" + json.dumps({
+            "repository": "OPNsense", "count": len(catalog),
+            "sha256": hashlib.sha256(candidate.stdout.encode()).hexdigest(),
+            "providers": observed}, sort_keys=True), flush=True)
+        for name in missing:
+            if observed[name] != "EXACT":
+                refused(name, observed[name])
     print("G11_PUBLISHED_DEPENDENCIES=" + json.dumps({
         "declared": sorted(deps), "missing": missing,
         "official_repo": "OPNsense"}, sort_keys=True), flush=True)
@@ -525,27 +554,46 @@ def self_test():
                 if name in installed:
                     return subprocess.CompletedProcess(argv, 0, name + "|" + installed[name] + "\n", "")
                 return subprocess.CompletedProcess(argv, 1, "", "db error" if case == "db-error" else "")
-            if argv[1] == "rquery":
-                assert argv[2:4] == ["-r", "OPNsense"] and argv[-1] == "gmake"
-                if case == "catalog-missing":
-                    return subprocess.CompletedProcess(argv, 1, "", "")
-                return subprocess.CompletedProcess(argv, 0, "gmake|" + ("foreign/gmake" if case == "wrong-catalog" else "devel/gmake") + "\n", "")
+            if "rquery" in argv:
+                assert argv == ["/usr/sbin/pkg", "-o", "REPO_AUTOUPDATE=false",
+                                "rquery", "-r", "OPNsense", "%n|%o|%v"]
+                rows = [f"fixture-{i}|devel/fixture-{i}|1.0" for i in range(700)]
+                rows.append("python313|lang/python313|3.13.18")
+                if case not in ("catalog-missing", "catalog-renamed"):
+                    rows.append("gmake|" + ("foreign/gmake" if case == "wrong-catalog" else "devel/gmake") + "|4.4.1")
+                if case == "catalog-renamed":
+                    rows.append("other-gmake|devel/gmake|4.4.1")
+                if case == "catalog-duplicate":
+                    rows.append("gmake|devel/gmake|4.4.2")
+                if case == "catalog-short":
+                    rows = rows[-2:]
+                return subprocess.CompletedProcess(argv, 1 if case == "catalog-error" else 0,
+                    "\n".join(rows) + "\n", "private warning" if case == "catalog-stderr" else "")
             assert argv == ["/usr/sbin/pkg", "install", "-y", "-r", "OPNsense", "gmake"]
             if case != "install-unproven":
                 installed["gmake"] = "devel/gmake"
             return subprocess.CompletedProcess(argv, 0, "", "")
-        with patch(__name__ + ".command", side_effect=fake), redirect_stdout(StringIO()):
+        with patch(__name__ + ".command", side_effect=fake), redirect_stdout(StringIO()) as output:
             try:
                 missing = prepare_published_dependencies([old, new])
-            except Refusal:
+            except Refusal as error:
                 assert case not in ("success", "already-installed")
+                expected = {"catalog-missing": "NAME_ABSENT", "catalog-renamed": "ORIGIN_OTHER_NAME",
+                            "wrong-catalog": "ORIGIN_MISMATCH", "catalog-duplicate": "CATALOG_INVALID",
+                            "catalog-short": "CATALOG_INVALID", "catalog-stderr": "CATALOG_QUERY_REFUSED",
+                            "catalog-error": "CATALOG_QUERY_REFUSED"}.get(case)
+                if expected:
+                    assert str(error) == "G11_OFFICIAL_DEP_PROVIDER_REFUSED:gmake:class=" + expected
+                    assert "private warning" not in output.getvalue()
+                    assert "fixture-" not in output.getvalue()
             else:
                 assert case in ("success", "already-installed")
                 assert missing == (["gmake"] if case == "success" else [])
         writes = [a for a in calls if a[0] == "/usr/bin/env" or a[1] == "install"]
         assert len(writes) == (2 if case in ("success", "bootstrap-fail", "install-unproven") else 0)
     for case in ("success", "already-installed", "wrong-installed", "db-error",
-                 "catalog-missing", "wrong-catalog", "bootstrap-fail", "install-unproven"):
+                 "catalog-missing", "wrong-catalog", "catalog-renamed", "catalog-duplicate",
+                 "catalog-short", "catalog-stderr", "catalog-error", "bootstrap-fail", "install-unproven"):
         run_case(case)
     for invalid in ({}, {"deps": {"--force": {"origin": "devel/gmake"}}},
                     {"deps": {"gmake": {"origin": "../bad/extra"}}},
@@ -557,7 +605,7 @@ def self_test():
                 untouched.assert_not_called()
             else:
                 raise AssertionError("invalid or conflicting manifest accepted")
-    print("PASS_G11_PUBLISHED_DEPENDENCY_PREFLIGHT=12/12")
+    print("PASS_G11_PUBLISHED_DEPENDENCY_PREFLIGHT=17/17")
     print("PASS_G11_PUBLISHED_SOURCE_SHAPES=1")
 
 if __name__ == "__main__":

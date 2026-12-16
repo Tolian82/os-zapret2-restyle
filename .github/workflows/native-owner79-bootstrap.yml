@@ -35,6 +35,7 @@ jobs:
         run: |
           set -eu
           python3.13 -m py_compile scripts/stage5-native-owner79-bootstrap.py
+          python3.13 scripts/test-native-package-hook-regression-contracts.py
           sh -n src/opnsense/scripts/OPNsense/Zapret/zapret_service.sh
           for hook in pkg/+PRE_INSTALL pkg/+PRE_DEINSTALL pkg/+POST_INSTALL; do sh -n "$hook"; done
           grep -Fq '7095e0b72098d181456c8cd16a8a844af9d1464de158dd5f27b706e0d7eef558' scripts/stage5-native-owner79-bootstrap.py

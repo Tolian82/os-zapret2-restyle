@@ -54,7 +54,15 @@ class BudgetContracts(unittest.TestCase):
             self.assertIsNotNone(match, (path, name))
             return match.group(0)
         central = extract('ci.yml', 'package')
-        targets = {'g03-native-disposable-first-install.yml': ['native-g03'], 'g06-native-fault-rollback.yml': ['native-g06-fault'], 'g06-native-shared-voice.yml': ['native-g06'], 'g08-native-prestart-lab.yml': ['native-g08'], 'g09-native-stage60.yml': ['native-g09'], 'native-owner79-bootstrap.yml': ['native'], 'owner-p0-protected-rescue.yml': ['native'], 'p5b2b-native-preview.yml': ['native'], 'p5c-native-preview.yml': ['native'], 's10-retired-auto-found-native.yml': ['native'], 'stage2-real-native-force-reinstall.yml': ['same-version-reinstall'], 'stage5-native-browser-wan.yml': ['genuine-installed-browser-wan'], 'stage5-native-cross-clean-running.yml': ['build-and-verify-clean-install'], 'stage5-native-running-voice.yml': ['one-native-sha-live-voice'], 'tz6v4-schema3-native-lifecycle.yml': ['native', 'native-stopped-list'], 'tz6v5-s04c-native-inventory.yml': ['cold'], 'tz6v5-s05c1-plain-fd9-native.yml': ['hot']}
+        targets = {'g03-native-disposable-first-install.yml': ['native-g03'], 'g06-native-fault-rollback.yml': ['native-g06-fault'], 'g06-native-shared-voice.yml': ['native-g06'], 'g08-native-prestart-lab.yml': ['native-g08'], 'g09-native-stage60.yml': ['native-g09'], 'native-owner79-bootstrap.yml': ['native'], 'owner-p0-protected-rescue.yml': ['native'], 'p5b2b-native-preview.yml': ['native'], 'p5c-native-preview.yml': ['native'], 's10-retired-auto-found-native.yml': ['native'], 'stage2-real-native-force-reinstall.yml': ['same-version-reinstall'], 'stage5-native-browser-wan.yml': ['genuine-installed-browser-wan'], 'stage5-native-cross-clean-running.yml': ['build-and-verify-clean-install'], 'stage5-native-running-voice.yml': ['one-native-sha-live-voice'], 'tz6v4-schema3-native-lifecycle.yml': ['native', 'native-stopped-list'], 'tz6v5-s04c-native-inventory.yml': ['cold', 'hot'], 'tz6v5-s05c1-plain-fd9-native.yml': ['hot', 'cold'],
+                   'protected-native-pkg-update.yml': ['native'],
+                   'stage2-native-production-build.yml': ['official-native-product-build'],
+                   'tz6v5-s05b2a-native-real-exit.yml': ['original_late_exit'],
+                   'tz6v5-s03e3j-auto-stage20-sample.yml': ['native'],
+                   'stage2-real-held-fd9-native-pkg.yml': ['real-held-fd9'],
+                   'stage2-real-firmware-unlock-bypass.yml': ['native-configd-unlock'],
+                   'g05-native-disposable-wan-only.yml': ['native-g05'],
+                   'g04-native-disposable-config-init.yml': ['native-g04']}
         for path, names in targets.items():
             for name in names:
                 with self.subTest(path=path, job=name):
