@@ -49,6 +49,53 @@ def installed_version():
     return p.stdout.strip()
 
 
+def verify_published107_initial_install(installed, query_version, query_status):
+    """Test-only evidence for the original _107 stopped-install gate.
+
+    Keep the same ordered predicates and stop at the first refusal. Never
+    expose pkg output, a foreign version, an argv, or a status message.
+    """
+    output = installed.stdout[-8192:] + "\n" + installed.stderr[-8192:]
+    evidence = {
+        "pkg_add_rc": installed.returncode,
+        "pkgdb_query_rc": None,
+        "exact_version": None,
+        "status_rc": None,
+        "hook_failure_marker": any(marker in output for marker in (
+            "PRE-INSTALL script failed", "POST-INSTALL script failed",
+            "PRE-DEINSTALL script failed", "POST-DEINSTALL script failed")),
+        "dependency_failure_marker": any(marker in output.lower() for marker in (
+            "missing dependency", "missing dependencies", "unresolved dependency",
+            "dependency is not found", "dependency not found")),
+    }
+
+    def finish(reason):
+        evidence["reason"] = reason
+        print("NATIVE_107_INITIAL_INSTALL_GATE=" +
+              json.dumps(evidence, sort_keys=True), flush=True)
+        return reason == "qualified-stopped"
+
+    if installed.returncode != 0:
+        return finish("pkg-add")
+    try:
+        query = query_version()
+    except (OSError, subprocess.SubprocessError):
+        return finish("pkgdb-probe-error")
+    evidence["pkgdb_query_rc"] = query.returncode
+    if query.returncode != 0:
+        return finish("pkgdb-query")
+    evidence["exact_version"] = query.stdout.strip() == "0.6.5_107"
+    if not evidence["exact_version"]:
+        return finish("pkgdb-version")
+    try:
+        evidence["status_rc"] = query_status().returncode
+    except (OSError, subprocess.SubprocessError):
+        return finish("status-probe-error")
+    if evidence["status_rc"] != 1:
+        return finish("not-stopped")
+    return finish("qualified-stopped")
+
+
 def original_fixture(filename, module_name):
     spec = importlib.util.spec_from_file_location(module_name, ROOT / "scripts" / filename)
     module = importlib.util.module_from_spec(spec)

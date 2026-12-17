@@ -340,6 +340,82 @@ pkg_update_finish_service pkg-update-finish sha version
                 fixture.classify_native_interrupted_refusal(
                     verified, service), "unqualified")
 
+    def test_historical107_initial_install_reports_exact_gate_and_short_circuits(self):
+        fixture_path = ROOT / "scripts" / "stage5-native-protected-update.py"
+        spec = importlib.util.spec_from_file_location("historical107_install_fixture", fixture_path)
+        fixture = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(fixture)
+        good_version = result([], stdout="0.6.5_107\n")
+        good_status = result([], rc=1, stdout="PRIVATE_STATUS")
+        cases = (
+            ("pkg-add", result([], 1, stderr="POST-INSTALL script failed PRIVATE"), None, None, 0, 0),
+            ("pkgdb-probe-error", result([]), OSError("PRIVATE"), None, 1, 0),
+            ("pkgdb-query", result([]), result([], 1, stdout="PRIVATE_VERSION"), None, 1, 0),
+            ("pkgdb-version", result([]), result([], stdout="PRIVATE_VERSION"), None, 1, 0),
+            ("status-probe-error", result([]), good_version, subprocess.TimeoutExpired("PRIVATE", 2), 1, 1),
+            ("not-stopped", result([]), good_version, result([], 0, stdout="PRIVATE_RUNNING"), 1, 1),
+            ("not-stopped", result([]), good_version, result([], 69, stderr="PRIVATE_REFUSAL"), 1, 1),
+            ("qualified-stopped", result([]), good_version, good_status, 1, 1),
+        )
+        for reason, added, version, status, queries, statuses in cases:
+            with self.subTest(reason=reason, status=status), redirect_stdout(StringIO()) as out:
+                q = mock.Mock(side_effect=version) if isinstance(version, Exception) else mock.Mock(return_value=version)
+                t = mock.Mock(side_effect=status) if isinstance(status, Exception) else mock.Mock(return_value=status)
+                self.assertEqual(fixture.verify_published107_initial_install(added, q, t), reason == "qualified-stopped")
+                self.assertEqual((q.call_count, t.call_count), (queries, statuses))
+                line = out.getvalue()
+                self.assertNotIn("PRIVATE", line)
+                self.assertEqual(len(line.splitlines()), 1)
+                self.assertTrue(line.startswith("NATIVE_107_INITIAL_INSTALL_GATE="))
+                report = json.loads(line.split("=", 1)[1])
+                self.assertEqual(report["reason"], reason)
+                self.assertEqual(report["pkg_add_rc"], added.returncode)
+                self.assertEqual(report["pkgdb_query_rc"], version.returncode if isinstance(version, subprocess.CompletedProcess) else None)
+                self.assertEqual(report["exact_version"], (version.stdout.strip() == "0.6.5_107") if isinstance(version, subprocess.CompletedProcess) and version.returncode == 0 else None)
+                self.assertEqual(report["status_rc"], status.returncode if isinstance(status, subprocess.CompletedProcess) else None)
+                self.assertEqual(report["hook_failure_marker"], reason == "pkg-add")
+
+    def test_historical107_reports_bounded_dependency_marker_without_raw_output(self):
+        fixture_path = ROOT / "scripts" / "stage5-native-protected-update.py"
+        spec = importlib.util.spec_from_file_location("historical107_marker_fixture", fixture_path)
+        fixture = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(fixture)
+        q, t = mock.Mock(), mock.Mock()
+        for stderr, expected in (("missing dependency: PRIVATE_PACKAGE", True),
+                                 ("PRIVATE_PACKAGE dependency not found", True),
+                                 ("missing dependency " + "X" * 9000, False),
+                                 ("PRIVATE_PACKAGE unrelated", False)):
+            with self.subTest(expected=expected), redirect_stdout(StringIO()) as out:
+                self.assertFalse(fixture.verify_published107_initial_install(result([], 1, stderr=stderr), q, t))
+                report = json.loads(out.getvalue().split("=", 1)[1])
+                self.assertEqual(report["dependency_failure_marker"], expected)
+                self.assertNotIn("PRIVATE_PACKAGE", out.getvalue())
+                self.assertNotIn("XXXXX", out.getvalue())
+        q.assert_not_called()
+        t.assert_not_called()
+
+    def test_both_published107_fixtures_use_shared_initial_install_gate(self):
+        import ast
+        for name, old, reason in (
+                ("stage5-native-published107-schema3-upgrade.py", "installed", "PUBLISHED_107_NATIVE_INSTALL_NOT_STOPPED"),
+                ("owner-p0-protected-rescue-native.py", "result", "PUBLISHED_107_INSTALL_FAILED")):
+            tree = ast.parse((ROOT / "scripts" / name).read_text())
+            main = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "main")
+            gates = [n for n in main.body if isinstance(n, ast.Expr) and isinstance(n.value, ast.Call)
+                     and isinstance(n.value.func, ast.Name) and n.value.func.id == "need"
+                     and len(n.value.args) == 2 and isinstance(n.value.args[1], ast.Constant)
+                     and n.value.args[1].value == reason]
+            self.assertEqual(len(gates), 1)
+            call = gates[0].value.args[0]
+            self.assertIsInstance(call, ast.Call)
+            self.assertEqual(ast.unparse(call.func), "protected.verify_published107_initial_install")
+            self.assertEqual(ast.unparse(call.args[0]), old)
+            self.assertTrue(all(isinstance(x, ast.Lambda) for x in call.args[1:]))
+            before = main.body[:main.body.index(gates[0])]
+            after = main.body[main.body.index(gates[0])+1:]
+            self.assertTrue(any("'add', '-f'" in ast.unparse(x) for x in before))
+            self.assertTrue(any(ast.unparse(x) == "wan.set_guest_lo0()" for x in after))
+
     def test_published107_postboot_mismatch_is_reported_not_masked(self):
         fixture_path = ROOT / "scripts" / "stage5-native-published107-schema3-upgrade.py"
         spec = importlib.util.spec_from_file_location(

@@ -16,6 +16,8 @@ on:
       - scripts/stage5-native-protected-update.py
       - scripts/test-own70-native-package-handoff.py
       - scripts/p5b2b-native-witness.py
+  push:
+    branches: ['ci/native/s14-historical107/**']
   workflow_dispatch:
 
 concurrency:
@@ -27,6 +29,11 @@ permissions:
 
 jobs:
   source:
+    if: >-
+      ${{ !startsWith(github.ref, 'refs/heads/ci/native/s14-historical107/') ||
+      (github.event_name == 'push' && github.event.sender.id == 309637356 &&
+       github.event.created && !github.event.deleted && !github.event.forced &&
+       github.ref == format('refs/heads/ci/native/s14-historical107/{0}', github.sha)) }}
     name: Exact published _107 pin, no unguarded native fallback
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -40,9 +47,16 @@ jobs:
       - name: Compile native acceptance and refuse non-FreeBSD execution
         run: |
           set -eu
+          case "$GITHUB_REF" in
+            refs/heads/ci/native/s14-historical107/*)
+              test "$GITHUB_REF" = "refs/heads/ci/native/s14-historical107/$GITHUB_SHA"
+              test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+              ;;
+          esac
           python3.13 -m py_compile scripts/stage5-native-published107-schema3-upgrade.py
           python3.13 scripts/stage5-native-published107-schema3-upgrade.py --self-test
           python3.13 -m py_compile scripts/stage5-native-protected-update.py
+          python3.13 scripts/test-protected-pkg-update.py
           if python3.13 scripts/stage5-native-published107-schema3-upgrade.py > /dev/null 2>&1; then
             echo "::error::Published_107 acceptance executed outside disposable FreeBSD"
             exit 1

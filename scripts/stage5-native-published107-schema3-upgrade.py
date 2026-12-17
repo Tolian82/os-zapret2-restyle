@@ -228,10 +228,11 @@ def main():
          "PUBLISHED_107_ARCHIVE_SHA_OR_ABI_UNQUALIFIED")
     installed = run(["/usr/sbin/pkg", "-o", "REPO_AUTOUPDATE=false",
                      "add", "-f", str(old)], timeout=210)
-    need(installed.returncode == 0 and
-         protected.installed_version() == OLD_VERSION and
-         run([str(service), "status"]).returncode == 1,
-         "PUBLISHED_107_NATIVE_INSTALL_NOT_STOPPED")
+    need(protected.verify_published107_initial_install(
+        installed,
+        lambda: protected.run(["pkg", "query", "%v", NAME]),
+        lambda: run([str(service), "status"])),
+        "PUBLISHED_107_NATIVE_INSTALL_NOT_STOPPED")
     need(service.is_file() and service.lstat().st_nlink == 1 and
          (service.parent / "protected_pkg_update.py").is_file(),
          "PUBLISHED_107_PROTECTED_OWNER_NOT_INSTALLED")

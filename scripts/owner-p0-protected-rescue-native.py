@@ -170,8 +170,11 @@ def main():
     fixed, manifest111 = pin_archive(FIXED)
     result = run(["pkg", "-o", "REPO_AUTOUPDATE=false", "add", "-f", str(old)],
                  timeout=240)
-    need(result.returncode == 0 and installed() == OLD[0] and status() == 1,
-         "PUBLISHED_107_INSTALL_FAILED")
+    need(protected.verify_published107_initial_install(
+        result,
+        lambda: run(["pkg", "query", "%v", NAME], timeout=30),
+        lambda: run([str(SERVICE), "status"], timeout=40)),
+        "PUBLISHED_107_INSTALL_FAILED")
     wan.set_guest_lo0()
     bridge.set_guest_list_mode()
     set_exclusions()
