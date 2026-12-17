@@ -14,6 +14,7 @@ from pathlib import Path
 import stat
 import subprocess
 import sys
+import tempfile
 import xml.etree.ElementTree as ET
 
 NAME = "os-zapret2-restyle"
@@ -518,6 +519,109 @@ def verify_durable_package_history(pkgpath):
     return history
 
 
+FD9 = Path("/var/run/zapret2-lifecycle.lock")
+FD9_FIELDS = ("st_dev", "st_ino", "st_mode", "st_uid", "st_gid", "st_nlink",
+              "st_size", "st_mtime_ns", "st_ctime_ns")
+
+
+def fd9_image(path):
+    try:
+        return tuple(getattr(path.lstat(), field) for field in FD9_FIELDS)
+    except FileNotFoundError:
+        return None
+
+
+def fd9_drift(before, after):
+    if before is None or after is None:
+        return ["presence"] if before != after else []
+    return [field for field, a, b in zip(FD9_FIELDS, before, after) if a != b]
+
+
+def fd9_trace_summary(text):
+    """Class-only observations from kdump -H -t cn; never emit trace text."""
+    calls = {}
+    counts = {}
+    records = 0
+    namei_records = 0
+    for line in text.splitlines():
+        match = re.match(r'^\s*(\d+)\s+(\d+)\s+.*?\s+(CALL|RET|NAMI)\s+(.*)$', line)
+        if match is None:
+            continue
+        pid, tid, kind, value = match.groups()
+        records += 1
+        namei_records += int(kind == "NAMI")
+        key = (pid, tid)
+        if kind == "CALL":
+            calls[key] = value
+        elif kind == "RET":
+            calls.pop(key, None)
+        elif value.strip('"') == str(FD9):
+            call = calls.get(key, "")
+            name = call.split("(", 1)[0]
+            if name in ("open", "openat"):
+                # A symbolic flag is only an observed attempt, not proof
+                # that the kernel accepted the call or that a write occurred.
+                if re.search(r"\bO_(?:WRONLY|RDWR|TRUNC|CREAT)\b", call):
+                    label = "open-write-intent"
+                elif "O_RDONLY" in call:
+                    label = "open-read-intent"
+                else:
+                    label = "open-flags-unknown"
+            elif name in ("stat", "lstat", "fstatat", "access", "faccessat", "readlink", "readlinkat"):
+                label = "inspect"
+            elif name in ("unlink", "unlinkat", "rename", "renameat", "chmod", "fchmodat",
+                          "chown", "fchownat", "truncate", "utimes", "utimensat", "link", "linkat"):
+                label = "mutation-intent"
+            else:
+                label = "other"
+            counts[label] = counts.get(label, 0) + 1
+    return {"status": "decoded" if namei_records else "unrecognized-format",
+            "records": records, "namei_records": namei_records,
+            "exact_path_lookups": sum(counts.values()), "classes": counts}
+
+
+def dry_run_with_trace():
+    # The caller has already attested a disposable FreeBSD guest. Only trace
+    # our child process tree, never attach to configd or system processes.
+    argv = ["/bin/sh", str(PACKAGED_PURGER), "--dry-run"]
+    if os.environ.get("ZAPRET2_G01_FD9_TRACE") != "1":
+        return require_run(argv, "DRY RUN:"), {"status": "not-requested"}, fd9_image(FD9)
+    tools = (Path("/usr/bin/ktrace"), Path("/usr/bin/kdump"))
+    if not all(p.is_file() and os.access(p, os.X_OK) for p in tools):
+        return require_run(argv, "DRY RUN:"), {"status": "unavailable"}, fd9_image(FD9)
+    with tempfile.TemporaryDirectory(prefix="g01-fd9-") as folder:
+        trace = Path(folder) / "trace"
+        trace.touch(mode=0o600, exist_ok=False)
+        output = require_run([str(tools[0]), "-i", "-t", "cn", "-f", str(trace), *argv], "DRY RUN:")
+        # Snapshot immediately after the actual command, before decoding.
+        after = fd9_image(FD9)
+        if not 0 < trace.stat().st_size <= 8 * 1024 * 1024:
+            return output, {"status": "empty-or-oversize"}, after
+        try:
+            result = run([str(tools[1]), "-H", "-t", "cn", "-f", str(trace)], timeout=30)
+        except Refusal:
+            return output, {"status": "decode-unavailable"}, after
+        if result.returncode or len(result.stdout) > 32 * 1024 * 1024:
+            return output, {"status": "decode-unavailable"}, after
+        return output, fd9_trace_summary(result.stdout), after
+
+
+def checked_dry_run():
+    # Strict equality remains the acceptance gate. Never print raw metadata,
+    # Config, command output or evidence paths, or try to repair the lock.
+    before = fd9_image(FD9)
+    output, trace, after = dry_run_with_trace()
+    if trace["status"] != "not-requested":
+        print("G01_DRY_RUN_FD9_TRACE=" + json.dumps(trace, sort_keys=True), flush=True)
+    if before != after:
+        print("G01_DRY_RUN_FD9_DRIFT=" + json.dumps({
+            "before_present": before is not None, "after_present": after is not None,
+            "changed_fields": fd9_drift(before, after),
+        }, sort_keys=True), flush=True)
+    need(before == after, "G01_DRY_RUN_CREATED_OR_MUTATED_NATIVE_FD9")
+    return output
+
+
 def execute():
     preflight()
     seed()
@@ -540,17 +644,7 @@ def execute():
         "system_owner": native_owner,
     }, sort_keys=True))
     dry_before = CONFIG.read_bytes()
-    fd9 = Path("/var/run/zapret2-lifecycle.lock")
-    before_fd9 = fd9.lstat() if fd9.exists() else None
-    output = require_run(["/bin/sh", str(PACKAGED_PURGER), "--dry-run"], "DRY RUN:")
-    after_fd9 = fd9.lstat() if fd9.exists() else None
-    need((before_fd9 is None and after_fd9 is None) or
-         (before_fd9 is not None and after_fd9 is not None and
-          (before_fd9.st_ino, before_fd9.st_size,
-           before_fd9.st_mtime_ns, before_fd9.st_ctime_ns) ==
-          (after_fd9.st_ino, after_fd9.st_size,
-           after_fd9.st_mtime_ns, after_fd9.st_ctime_ns)),
-         "G01_DRY_RUN_CREATED_OR_MUTATED_NATIVE_FD9")
+    output = checked_dry_run()
     need("Package: installed" in output and "Firmware registration: present" in output,
          "DRY_RUN_DID_NOT_DETECT_PACKAGE_OR_SAVED_CONFIG")
     need(CONFIG.read_bytes() == dry_before and REPO.exists(),

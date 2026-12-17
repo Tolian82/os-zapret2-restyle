@@ -132,6 +132,137 @@ class PackagedPurgeTest(unittest.TestCase):
         self.assertIn('setup_transaction.sh', native)
         self.assertNotIn('NOT_EMPTY_FOR_G01_CONFIG_SEED', native)
 
+    def test_g01_dry_run_fd9_drift_is_classified_and_refused(self):
+        import contextlib
+        import importlib.util
+        import io
+        import json
+        import os
+        import tempfile
+        from unittest import mock
+        spec = importlib.util.spec_from_file_location("g01_fd9", ROOT / "scripts/stage2-opnsense-real-native-purge.py")
+        native = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(native)
+        with tempfile.TemporaryDirectory() as folder:
+            lock = Path(folder) / "private-lock"
+            for case in ("absent", "unchanged", "created", "removed", "truncated", "mode", "replaced"):
+                with self.subTest(case=case):
+                    lock.unlink(missing_ok=True)
+                    if case not in ("absent", "created"):
+                        lock.write_bytes(b"private-lock-bytes")
+                    def run_dry(argv, marker):
+                        self.assertEqual(argv, ["/bin/sh", str(native.PACKAGED_PURGER), "--dry-run"])
+                        self.assertEqual(marker, "DRY RUN:")
+                        if case == "created":
+                            lock.touch()
+                        elif case == "removed":
+                            lock.unlink()
+                        elif case == "truncated":
+                            lock.write_bytes(b"")
+                        elif case == "mode":
+                            lock.chmod(0o600 if lock.stat().st_mode & 0o077 else 0o644)
+                        elif case == "replaced":
+                            replacement = lock.with_suffix(".new")
+                            replacement.write_bytes(lock.read_bytes())
+                            os.replace(replacement, lock)
+                        return "DRY RUN:"
+                    with mock.patch.object(native, "FD9", lock), \
+                         mock.patch.dict(os.environ, {"ZAPRET2_G01_FD9_TRACE": "0"}), \
+                         mock.patch.object(native, "require_run", side_effect=run_dry) as run, \
+                         contextlib.redirect_stdout(io.StringIO()) as out:
+                        if case in ("absent", "unchanged"):
+                            self.assertEqual(native.checked_dry_run(), "DRY RUN:")
+                            self.assertEqual(out.getvalue(), "")
+                        else:
+                            with self.assertRaisesRegex(native.Refusal, "G01_DRY_RUN_CREATED_OR_MUTATED_NATIVE_FD9"):
+                                native.checked_dry_run()
+                            line = out.getvalue().strip()
+                            self.assertTrue(line.startswith("G01_DRY_RUN_FD9_DRIFT="))
+                            row = json.loads(line.split("=", 1)[1])
+                            expected = {"created": "presence", "removed": "presence", "truncated": "st_size",
+                                        "mode": "st_mode", "replaced": "st_ino"}[case]
+                            self.assertIn(expected, row["changed_fields"])
+                            self.assertNotIn("private", line)
+                        run.assert_called_once()
+        target = str(native.FD9)
+        rows = [f'1 10 python CALL fstatat(0,0x1,0x2,0)',
+                f'1 10 python NAMI "{target}"', '1 10 python RET fstatat 0',
+                '2 20 sh CALL openat(0,0x1,O_WRONLY|O_TRUNC,0)',
+                '2 21 sh CALL openat(0,0x2,O_RDONLY,0)',
+                f'2 20 sh NAMI "{target}"', f'2 21 sh NAMI "{target}"',
+                '2 21 sh NAMI "/private/secret"',
+                '2 20 sh RET openat -1', '2 21 sh RET openat 3',
+                '3 30 sh CALL unlink(0x1)', f'3 30 sh NAMI "{target}"',
+                '4 40 sh CALL open(0x1,0x0)', f'4 40 sh NAMI "{target}"']
+        summary = native.fd9_trace_summary("\n".join(rows))
+        self.assertEqual(summary["status"], "decoded")
+        self.assertEqual(summary["exact_path_lookups"], 5)
+        self.assertEqual(summary["classes"], {"inspect": 1, "open-write-intent": 1,
+                         "open-read-intent": 1, "mutation-intent": 1, "open-flags-unknown": 1})
+        self.assertNotIn("private", json.dumps(summary))
+        self.assertEqual(native.fd9_trace_summary("unparsed")["status"], "unrecognized-format")
+
+    def test_g01_fd9_trace_is_ephemeral_child_only_and_never_replays(self):
+        import importlib.util
+        import os
+        import tempfile
+        from types import SimpleNamespace
+        from unittest import mock
+        spec = importlib.util.spec_from_file_location("g01_trace", ROOT / "scripts/stage2-opnsense-real-native-purge.py")
+        native = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(native)
+        real_path = Path
+        for case in ("unavailable", "decoded", "decode-error", "oversize", "dry-refused"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as folder:
+                root = Path(folder)
+                lock = root / "fd9"
+                lock.touch()
+                tools = {name: root / name for name in ("ktrace", "kdump")}
+                if case != "unavailable":
+                    for p in tools.values():
+                        p.touch(mode=0o700)
+                def path(value):
+                    return tools[real_path(value).name] if str(value).startswith("/usr/bin/") else real_path(value)
+                traces = []
+                def child(argv, marker):
+                    self.assertEqual(marker, "DRY RUN:")
+                    self.assertEqual(argv[-3:], ["/bin/sh", str(native.PACKAGED_PURGER), "--dry-run"])
+                    if case == "unavailable":
+                        self.assertEqual(len(argv), 3)
+                    else:
+                        self.assertEqual(argv[:5], [str(tools["ktrace"]), "-i", "-t", "cn", "-f"])
+                        trace = real_path(argv[5]); traces.append(trace)
+                        self.assertEqual(trace.parent.stat().st_mode & 0o777, 0o700)
+                        self.assertEqual(trace.stat().st_mode & 0o777, 0o600)
+                        with trace.open("wb") as stream:
+                            stream.truncate(8 * 1024 * 1024 + 1 if case == "oversize" else 1)
+                    if case == "dry-refused":
+                        raise native.Refusal("real dry run refused")
+                    return "DRY RUN:"
+                def decode(argv, timeout):
+                    self.assertEqual(argv, [str(tools["kdump"]), "-H", "-t", "cn", "-f", str(traces[0])])
+                    self.assertEqual(timeout, 30)
+                    if case == "decode-error":
+                        raise native.Refusal("decoder unavailable")
+                    return SimpleNamespace(returncode=0, stdout=f'1 2 python CALL fstatat(0,0x1,0x2,0)\n1 2 python NAMI "{lock}"')
+                with mock.patch.object(native, "Path", side_effect=path), \
+                     mock.patch.object(native, "FD9", lock), \
+                     mock.patch.dict(os.environ, {"ZAPRET2_G01_FD9_TRACE": "1"}), \
+                     mock.patch.object(native, "require_run", side_effect=child) as invoke, \
+                     mock.patch.object(native, "run", side_effect=decode) as observer:
+                    if case == "dry-refused":
+                        with self.assertRaisesRegex(native.Refusal, "real dry run refused"):
+                            native.dry_run_with_trace()
+                    else:
+                        output, result, after = native.dry_run_with_trace()
+                        self.assertEqual(output, "DRY RUN:")
+                        self.assertEqual(after, native.fd9_image(lock))
+                        self.assertEqual(result["status"], {"unavailable": "unavailable", "decoded": "decoded",
+                            "decode-error": "decode-unavailable", "oversize": "empty-or-oversize"}[case])
+                    invoke.assert_called_once()
+                    self.assertEqual(observer.call_count, int(case in ("decoded", "decode-error")))
+                self.assertTrue(all(not trace.parent.exists() for trace in traces))
+
     def test_g01_release_cache_is_scoped_and_reused_for_both_real_setups(self):
         import ast
         import importlib.util
