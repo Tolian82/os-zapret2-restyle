@@ -221,11 +221,13 @@ def main():
     need(not old.exists() and not old.is_symlink(),
          "PREEXISTING_107_PACKAGE_FILE")
     downloaded = run(["/usr/bin/fetch", "-o", str(old), OLD_URL], timeout=120)
-    need(downloaded.returncode == 0 and protected.sha(old) == OLD_SHA256 and
-         manifest(old).get("name") == NAME and
-         manifest(old).get("version") == OLD_VERSION and
-         manifest(old).get("abi") == "FreeBSD:15:amd64",
+    need(downloaded.returncode == 0 and protected.sha(old) == OLD_SHA256,
          "PUBLISHED_107_ARCHIVE_SHA_OR_ABI_UNQUALIFIED")
+    old_manifest = manifest(old)
+    need(old_manifest.get("name") == NAME and old_manifest.get("version") == OLD_VERSION and
+         old_manifest.get("abi") == "FreeBSD:15:amd64",
+         "PUBLISHED_107_ARCHIVE_SHA_OR_ABI_UNQUALIFIED")
+    protected.prepare_historical107_dependencies([old_manifest])
     installed = run(["/usr/sbin/pkg", "-o", "REPO_AUTOUPDATE=false",
                      "add", "-f", str(old)], timeout=210)
     need(protected.verify_published107_initial_install(

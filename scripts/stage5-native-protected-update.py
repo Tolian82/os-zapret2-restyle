@@ -103,6 +103,47 @@ def original_fixture(filename, module_name):
     return module
 
 
+def prepare_historical107_dependencies(manifests, *, p0=False):
+    """Use the existing G11 official dependency gate on already SHA-pinned assets.
+
+    This is disposable fixture preparation, never a production pkg fallback.
+    P0 must qualify the complete _107/_109/_111 chain before the first add.
+    """
+    common = ("ZAPRET2_NATIVE_BUILD_CI", "ZAPRET2_STAGE0_DISPOSABLE_OFFICIAL_MK",
+              "ZAPRET2_PROTECTED_PKG_NATIVE_TEST")
+    mode = "ZAPRET2_OWNER_P0_DISPOSABLE" if p0 else "ZAPRET2_PUBLISHED107_SCHEMA3_DISPOSABLE"
+    other = "ZAPRET2_PUBLISHED107_SCHEMA3_DISPOSABLE" if p0 else "ZAPRET2_OWNER_P0_DISPOSABLE"
+    need(type(p0) is bool and os.environ.get("GITHUB_ACTIONS") == "true" and
+         all(os.environ.get(key) == "1" for key in (*common, mode)) and
+         os.environ.get(other) != "1" and os.geteuid() == 0 and
+         os.uname().sysname == "FreeBSD" and os.uname().machine == "amd64" and
+         not os.path.lexists("/root/zapret2-ci-tools/universal-v1"),
+         "HISTORICAL107_DISPOSABLE_DEPENDENCY_GATE_REQUIRED")
+    expected = ["0.6.5_107", "0.6.5_109", "0.6.5_111"] if p0 else ["0.6.5_107"]
+    need(isinstance(manifests, list) and all(isinstance(item, dict) and
+         item.get("name") == NAME and item.get("abi") == "FreeBSD:15:amd64"
+         for item in manifests) and [item.get("version") for item in manifests] == expected,
+         "HISTORICAL107_MANIFEST_SCOPE_REFUSED")
+    vm = run(["/sbin/sysctl", "-n", "kern.vm_guest"])
+    abi = run(["/usr/sbin/pkg", "config", "ABI"])
+    absent = run(["/usr/sbin/pkg", "info", "-e", NAME])
+    need(vm.returncode == 0 and vm.stdout.strip().lower() not in ("", "none", "unknown") and
+         abi.returncode == 0 and abi.stdout.strip() == "FreeBSD:15:amd64" and
+         absent.returncode == 1 and not absent.stdout.strip() and not absent.stderr.strip(),
+         "HISTORICAL107_DISPOSABLE_DEPENDENCY_GUEST_REFUSED")
+    official = original_fixture("stage11-published-upgrade-purge-clean.py", "historical107_official_deps")
+    try:
+        declared = official.published_dependency_origins(manifests)
+        print("NATIVE_107_DEPENDENCY_MANIFEST=" + json.dumps({
+            "versions": expected, "declared": sorted(declared), "repository": "OPNsense"}, sort_keys=True), flush=True)
+        installed = official.prepare_published_dependencies(manifests)
+    except official.Refusal:
+        print('NATIVE_107_DEPENDENCY_GATE={"status": "refused"}', flush=True)
+        raise RuntimeError("HISTORICAL107_OFFICIAL_DEPENDENCY_REFUSED") from None
+    print("NATIVE_107_DEPENDENCY_GATE=" + json.dumps({
+        "status": "qualified", "installed": installed, "versions": expected}, sort_keys=True), flush=True)
+
+
 def seed_qualified_stable_tag_for_disposable_guest(g03, *, schema3_canary=False,
                                                      prestart_lab=False, g06_shared=False, early_start=False,
                                                      g07_ack=False, g07_negative=False,

@@ -165,9 +165,10 @@ def main():
     need(digest(candidate) == built["real_native_pkg"]["sha256"],
          "NATIVE_RECOVERY_CODE_PACKAGE_MISMATCH")
     print("P0_RECOVERY_CODE_PKG_SHA256=" + digest(candidate), flush=True)
-    old, _ = pin_archive(OLD)
-    broken, _ = pin_archive(BROKEN)
+    old, old_manifest = pin_archive(OLD)
+    broken, broken_manifest = pin_archive(BROKEN)
     fixed, manifest111 = pin_archive(FIXED)
+    protected.prepare_historical107_dependencies([old_manifest, broken_manifest, manifest111], p0=True)
     result = run(["pkg", "-o", "REPO_AUTOUPDATE=false", "add", "-f", str(old)],
                  timeout=240)
     need(protected.verify_published107_initial_install(

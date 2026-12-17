@@ -416,6 +416,80 @@ pkg_update_finish_service pkg-update-finish sha version
             self.assertTrue(any("'add', '-f'" in ast.unparse(x) for x in before))
             self.assertTrue(any(ast.unparse(x) == "wan.set_guest_lo0()" for x in after))
 
+    def test_historical107_dependency_preflight_reuses_official_gate(self):
+        from types import SimpleNamespace
+        spec = importlib.util.spec_from_file_location("historical107_deps", ROOT / "scripts/stage5-native-protected-update.py")
+        fixture = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(fixture)
+        manifests = [{"name": "os-zapret2-restyle", "version": "0.6.5_" + v,
+                      "abi": "FreeBSD:15:amd64", "deps": {"gmake": {"origin": "devel/gmake"}}}
+                     for v in ("107", "109", "111")]
+        flags = {"GITHUB_ACTIONS": "true", "ZAPRET2_NATIVE_BUILD_CI": "1",
+                 "ZAPRET2_STAGE0_DISPOSABLE_OFFICIAL_MK": "1", "ZAPRET2_PROTECTED_PKG_NATIVE_TEST": "1",
+                 "ZAPRET2_PUBLISHED107_SCHEMA3_DISPOSABLE": "1"}
+        p0flags = {**flags, "ZAPRET2_OWNER_P0_DISPOSABLE": "1"}
+        del p0flags["ZAPRET2_PUBLISHED107_SCHEMA3_DISPOSABLE"]
+        class OfficialRefusal(RuntimeError):
+            pass
+        official = SimpleNamespace(Refusal=OfficialRefusal,
+            published_dependency_origins=mock.Mock(return_value={"gmake": "devel/gmake"}),
+            prepare_published_dependencies=mock.Mock(return_value=["gmake"]))
+        def native(argv, **kwargs):
+            if argv == ["/sbin/sysctl", "-n", "kern.vm_guest"]:
+                return result(argv, stdout="kvm\n")
+            if argv == ["/usr/sbin/pkg", "info", "-e", fixture.NAME]:
+                return result(argv, 1)
+            if argv == ["/usr/sbin/pkg", "config", "ABI"]:
+                return result(argv, stdout="FreeBSD:15:amd64\n")
+            raise AssertionError(argv)
+        with mock.patch.object(fixture.os, "geteuid", return_value=0), \
+             mock.patch.object(fixture.os, "uname", return_value=SimpleNamespace(sysname="FreeBSD", machine="amd64")), \
+             mock.patch.object(fixture.os.path, "lexists", return_value=False) as reusable, \
+             mock.patch.object(fixture, "run", side_effect=native) as runner, \
+             mock.patch.object(fixture, "original_fixture", return_value=official) as loader:
+            with mock.patch.dict(os.environ, flags, clear=True), redirect_stdout(StringIO()) as out:
+                fixture.prepare_historical107_dependencies(manifests[:1])
+                official.prepare_published_dependencies.assert_called_once_with(manifests[:1])
+                self.assertIn('"status": "qualified"', out.getvalue())
+                self.assertIn('"gmake"', out.getvalue())
+                with self.assertRaisesRegex(RuntimeError, "MANIFEST_SCOPE"):
+                    fixture.prepare_historical107_dependencies(manifests)
+            official.prepare_published_dependencies.reset_mock()
+            with mock.patch.dict(os.environ, p0flags, clear=True), redirect_stdout(StringIO()) as out:
+                fixture.prepare_historical107_dependencies(manifests, p0=True)
+                official.prepare_published_dependencies.assert_called_once_with(manifests)
+                self.assertIn('"0.6.5_111"', out.getvalue())
+                official.prepare_published_dependencies.side_effect = OfficialRefusal("G11_OFFICIAL_DEP_PROVIDER_REFUSED:gmake:class=NAME_ABSENT")
+                with self.assertRaisesRegex(RuntimeError, "HISTORICAL107_OFFICIAL_DEPENDENCY_REFUSED"):
+                    fixture.prepare_historical107_dependencies(manifests, p0=True)
+                self.assertIn('"status": "refused"', out.getvalue())
+            loader.reset_mock()
+            runner.reset_mock()
+            with mock.patch.dict(os.environ, {}, clear=True):
+                with self.assertRaisesRegex(RuntimeError, "DISPOSABLE"):
+                    fixture.prepare_historical107_dependencies(manifests[:1])
+            reusable.return_value = True
+            with mock.patch.dict(os.environ, flags, clear=True):
+                with self.assertRaisesRegex(RuntimeError, "DISPOSABLE"):
+                    fixture.prepare_historical107_dependencies(manifests[:1])
+            loader.assert_not_called()
+            runner.assert_not_called()
+
+    def test_historical107_dependency_gate_precedes_real_pkg_add(self):
+        import ast
+        for name, argument in (("stage5-native-published107-schema3-upgrade.py", "[old_manifest]"),
+                               ("owner-p0-protected-rescue-native.py", "[old_manifest, broken_manifest, manifest111]")):
+            tree = ast.parse((ROOT / "scripts" / name).read_text())
+            main = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "main")
+            gates = [(i, n.value) for i, n in enumerate(main.body) if isinstance(n, ast.Expr)
+                     and isinstance(n.value, ast.Call) and ast.unparse(n.value.func) == "protected.prepare_historical107_dependencies"]
+            self.assertEqual(len(gates), 1)
+            i, gate = gates[0]
+            self.assertEqual(ast.unparse(gate.args[0]), argument)
+            adds = [j for j, n in enumerate(main.body) if "'add', '-f'" in ast.unparse(n)]
+            self.assertTrue(adds and i < adds[0])
+            self.assertTrue(any("old_manifest" in ast.unparse(n) for n in main.body[:i]))
+
     def test_published107_postboot_mismatch_is_reported_not_masked(self):
         fixture_path = ROOT / "scripts" / "stage5-native-published107-schema3-upgrade.py"
         spec = importlib.util.spec_from_file_location(
