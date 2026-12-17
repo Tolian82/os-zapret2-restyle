@@ -176,7 +176,7 @@ jobs:
           for pid in "$p1" "$p2" "$p3"; do wait "$pid" || rc=1; done
           test "$rc" = 0
           rc=0
-          mode=--native-static-ipv6-wan
+          mode=--native-static-ipv6-wan-change
           [[ "$GITHUB_REF" != refs/heads/ci/native/s14-force/* ]] || mode=--native-start-physical
           refusal=$(python3.13 scripts/stage2-opnsense-schema3-native-lifecycle.py "$mode" 2>&1) || rc=$?
           test "$rc" = 2
@@ -472,7 +472,7 @@ jobs:
             # Keep the qualified first-OFF path for PR/manual regression;
             # draft push qualifies the distinct first-ON durable transaction.
             if [ '${{ startsWith(github.ref, 'refs/heads/ci/native/s14-wan/') }}' = true ]; then
-              /usr/local/bin/python3 scripts/stage2-opnsense-schema3-native-lifecycle.py --native-static-ipv6-wan
+              /usr/local/bin/python3 scripts/stage2-opnsense-schema3-native-lifecycle.py --native-static-ipv6-wan-change
             elif [ '${{ startsWith(github.ref, 'refs/heads/ci/native/s14-force/') }}' = true ]; then
               /usr/local/bin/python3 scripts/stage2-opnsense-schema3-native-lifecycle.py --native-start-physical
             elif [ '${{ github.event_name }}' = push ]; then
