@@ -6,6 +6,7 @@ Do NOT run this on the owner router; guard actual VM, root, exact source, and op
 """
 import copy
 import hashlib
+import importlib.util
 import json
 import os
 import re
@@ -113,6 +114,8 @@ def preflight():
          "FreeBSD:15:amd64", "WRONG_PKG_ABI")
     guest = require_run(["/sbin/sysctl", "-n", "kern.vm_guest"]).strip().lower()
     need(guest not in ("none", "unknown", ""), "NOT_A_DISPOSABLE_GUEST")
+    need(not os.path.lexists("/root/zapret2-ci-tools/universal-v1"),
+         "G01_REUSABLE_GUEST_FORBIDDEN")
     need(PURGER.is_file() and not PURGER.is_symlink(), "MISSING_STANDALONE_PURGER")
     attest_installed_purger()
     need(run(["/usr/sbin/pkg", "info", "-e", NAME]).returncode == 0,
@@ -169,6 +172,24 @@ try {
     require_run(["/usr/local/bin/php", "-r", php])
     need(xml(CONFIG.read_bytes()).findtext("OPNsense/Zapret/purgeSentinel") ==
          "g01-disposable-owned", "CONFIG_SEED_NOT_SAVED")
+def original_fixture(filename):
+    spec = importlib.util.spec_from_file_location(filename, Path(__file__).with_name(filename))
+    fixture = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(fixture)
+    return fixture
+
+
+def seed_g01_release_cache():
+    # Only the disposable fixture supplies known release metadata. The real
+    # installed setup still checks out and builds the exact upstream Git tag.
+    cache = original_fixture("stage5-native-protected-update.py")
+    g03 = original_fixture("stage2-opnsense-g03-first-install.py")
+    try:
+        cache.seed_qualified_stable_tag_for_disposable_guest(g03, g01_purge=True)
+    except RuntimeError as exc:
+        raise Refusal(str(exc)) from exc
+
+
 def seed():
     seed_config()
 
@@ -177,6 +198,7 @@ def seed():
     # can be purged without touching the installed OPNsense system.
     setup = Path("/usr/local/opnsense/scripts/OPNsense/Zapret/setup_transaction.sh")
     need(setup.is_file() and not setup.is_symlink(), "NATIVE_SETUP_SCRIPT_MISSING")
+    seed_g01_release_cache()
     upstream = run(["/bin/sh", str(setup), "install", "v1.0.7"], timeout=300)
     need(upstream.returncode == 0, "NATIVE_UPSTREAM_1_0_7_INSTALL_FAILED:" +
          str(upstream.returncode) + ":" + upstream.stderr[-450:])
@@ -300,12 +322,18 @@ try {
          "RUNNING_PROFILE_NOT_BOUND_TO_LOOPBACK")
 
     setup = Path("/usr/local/opnsense/scripts/OPNsense/Zapret/setup_transaction.sh")
+    need(setup.is_file() and not setup.is_symlink(), "NATIVE_SETUP_SCRIPT_MISSING")
+    seed_g01_release_cache()
     installed = run(["/bin/sh", str(setup), "install", "v1.0.7"], timeout=300)
     need(installed.returncode == 0, "RUNNING_RUNTIME_INSTALL_FAILED:" +
          str(installed.returncode) + ":" + installed.stderr[-450:])
     engine = RUNTIME / "binaries/my/dvtws2"
     need(engine.is_file() and os.access(engine, os.X_OK),
          "RUNNING_NATIVE_UPSTREAM_ENGINE_MISSING")
+    exact_tag = require_run(["/usr/local/bin/git", "-c",
+                             "safe.directory=" + str(RUNTIME),
+                             "-C", str(RUNTIME), "describe", "--tags", "--exact-match"]).strip()
+    need(exact_tag == "v1.0.7", "RUNNING_UNQUALIFIED_UPSTREAM_CHECKOUT_TAG")
     service = Path("/usr/local/opnsense/scripts/OPNsense/Zapret/zapret_service.sh")
     need(service.is_file() and not service.is_symlink(), "RUNNING_NATIVE_SERVICE_MISSING")
     before = CONFIG.read_bytes()

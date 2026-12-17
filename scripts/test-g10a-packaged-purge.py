@@ -132,6 +132,102 @@ class PackagedPurgeTest(unittest.TestCase):
         self.assertIn('setup_transaction.sh', native)
         self.assertNotIn('NOT_EMPTY_FOR_G01_CONFIG_SEED', native)
 
+    def test_g01_release_cache_is_scoped_and_reused_for_both_real_setups(self):
+        import ast
+        import importlib.util
+        import os
+        import tempfile
+        from types import SimpleNamespace
+        from unittest import mock
+
+        def load(name):
+            spec = importlib.util.spec_from_file_location(name, ROOT / "scripts" / (name + ".py"))
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            return module
+
+        protected = load("stage5-native-protected-update")
+        purge = load("stage2-opnsense-real-native-purge")
+        upstream = SimpleNamespace(RELEASE="v1.0.7")
+        flags = {"GITHUB_ACTIONS": "true", "ZAPRET2_NATIVE_BUILD_CI": "1",
+                 "ZAPRET2_G01_DISPOSABLE_NATIVE": "1", "ZAPRET2_PURGE_DISPOSABLE_GUEST": "1"}
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp) / "state"
+            def safe_path(value):
+                self.assertEqual(value, "/var/db/zapret2-restyle")
+                return base
+            with mock.patch.object(protected, "Path", side_effect=safe_path) as path, \
+                 mock.patch.object(protected.os, "geteuid", return_value=0), \
+                 mock.patch.object(protected.os, "uname", return_value=SimpleNamespace(sysname="FreeBSD", machine="amd64")), \
+                 mock.patch.object(protected.os.path, "lexists", return_value=False) as reusable:
+                for key in flags:
+                    with self.subTest(missing=key), mock.patch.dict(os.environ,
+                            {k:v for k,v in flags.items() if k != key}, clear=True):
+                        with self.assertRaisesRegex(RuntimeError, "NOT_QUALIFIED"):
+                            protected.seed_qualified_stable_tag_for_disposable_guest(upstream, g01_purge=True)
+                with mock.patch.dict(os.environ, flags, clear=True):
+                    for extra in ({"inventory": True}, {"g01_purge": 1}):
+                        with self.assertRaisesRegex(RuntimeError, "SCOPE_INVALID"):
+                            protected.seed_qualified_stable_tag_for_disposable_guest(upstream, **({"g01_purge": True} | extra))
+                    reusable.return_value = True
+                    with self.assertRaisesRegex(RuntimeError, "NOT_QUALIFIED"):
+                        protected.seed_qualified_stable_tag_for_disposable_guest(upstream, g01_purge=True)
+                    reusable.return_value = False
+                    with mock.patch.object(protected.os, "uname", return_value=SimpleNamespace(sysname="Linux", machine="amd64")):
+                        with self.assertRaisesRegex(RuntimeError, "NOT_QUALIFIED"):
+                            protected.seed_qualified_stable_tag_for_disposable_guest(upstream, g01_purge=True)
+                    with mock.patch.object(protected.os, "uname", return_value=SimpleNamespace(sysname="FreeBSD", machine="arm64")):
+                        with self.assertRaisesRegex(RuntimeError, "NOT_QUALIFIED"):
+                            protected.seed_qualified_stable_tag_for_disposable_guest(upstream, g01_purge=True)
+                    with mock.patch.object(protected.os, "geteuid", return_value=1000):
+                        with self.assertRaisesRegex(RuntimeError, "NOT_QUALIFIED"):
+                            protected.seed_qualified_stable_tag_for_disposable_guest(upstream, g01_purge=True)
+                    with self.assertRaisesRegex(RuntimeError, "NOT_QUALIFIED"):
+                        protected.seed_qualified_stable_tag_for_disposable_guest(SimpleNamespace(RELEASE="v9.9.9"), g01_purge=True)
+                    path.assert_not_called()
+                    # Production-independent fixture uses real temporary bytes and exclusive creation.
+                    # Non-root runners cannot create a root-owned fixture: prove
+                    # their qualified scope reaches the fixed cache path only.
+                    if os.stat(tmp).st_uid == 0:
+                        protected.seed_qualified_stable_tag_for_disposable_guest(upstream, g01_purge=True)
+                        cache = base / "releases.cache"
+                        self.assertEqual(cache.read_bytes(), b"v1.0.7\n")
+                        original = cache.stat()
+                        with self.assertRaisesRegex(RuntimeError, "PREEXISTS"):
+                            protected.seed_qualified_stable_tag_for_disposable_guest(upstream, g01_purge=True)
+                        self.assertEqual(cache.stat().st_ino, original.st_ino)
+                        cache.unlink()
+                        base.rmdir()
+                        protected.seed_qualified_stable_tag_for_disposable_guest(upstream, g01_purge=True)
+                        self.assertEqual(cache.read_bytes(), b"v1.0.7\n")
+                        cache.unlink()
+                        cache.symlink_to(base / "missing")
+                        with self.assertRaisesRegex(RuntimeError, "PREEXISTS"):
+                            protected.seed_qualified_stable_tag_for_disposable_guest(upstream, g01_purge=True)
+                        self.assertTrue(cache.is_symlink())
+                    else:
+                        class BeforeCacheAccess(Exception):
+                            pass
+                        path.side_effect = BeforeCacheAccess
+                        with self.assertRaises(BeforeCacheAccess):
+                            protected.seed_qualified_stable_tag_for_disposable_guest(upstream, g01_purge=True)
+                        path.assert_called_once_with("/var/db/zapret2-restyle")
+        with mock.patch.object(purge, "original_fixture", side_effect=[protected, upstream]), \
+             mock.patch.object(protected, "seed_qualified_stable_tag_for_disposable_guest") as seed:
+            purge.seed_g01_release_cache()
+            seed.assert_called_once_with(upstream, g01_purge=True)
+        with mock.patch.object(purge, "original_fixture", side_effect=[protected, upstream]), \
+             mock.patch.object(protected, "seed_qualified_stable_tag_for_disposable_guest", side_effect=RuntimeError("NATIVE_STABLE_RELEASE_CACHE_PREEXISTS")):
+            with self.assertRaisesRegex(purge.Refusal, "NATIVE_STABLE_RELEASE_CACHE_PREEXISTS"):
+                purge.seed_g01_release_cache()
+        tree = ast.parse((ROOT / "scripts/stage2-opnsense-real-native-purge.py").read_text())
+        for name in ("seed", "verify_running_purge_after_reinstall"):
+            function = next(x for x in tree.body if isinstance(x, ast.FunctionDef) and x.name == name)
+            source = ast.unparse(function)
+            self.assertEqual(source.count("seed_g01_release_cache()"), 1)
+            self.assertLess(source.index("seed_g01_release_cache()"), source.index("run(['/bin/sh', str(setup), 'install', 'v1.0.7']"))
+            self.assertIn("'describe', '--tags', '--exact-match'", source)
+
     def test_readme_includes_local_safety_instructions(self):
         readme = (ROOT / "README.md").read_text()
         self.assertIn(LOCAL + " --dry-run", readme)

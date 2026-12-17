@@ -59,17 +59,22 @@ def original_fixture(filename, module_name):
 def seed_qualified_stable_tag_for_disposable_guest(g03, *, schema3_canary=False,
                                                      prestart_lab=False, g06_shared=False, early_start=False,
                                                      g07_ack=False, g07_negative=False,
-                                                     g07_batch=False, inventory=False):
+                                                     g07_batch=False, inventory=False, g01_purge=False):
     """Reuse the already native-verified _85 public stable-release cache tactic.
 
     This is test-only setup metadata, never a runtime fallback. The installed
     setup worker still clones, verifies the exact upstream Git tag and compiles.
     """
     modes = (schema3_canary, prestart_lab, g06_shared, early_start,
-             g07_ack, g07_negative, g07_batch, inventory)
+             g07_ack, g07_negative, g07_batch, inventory, g01_purge)
     need(all(type(flag) is bool for flag in modes) and sum(modes) <= 1,
          "NATIVE_STABLE_RELEASE_CACHE_SCOPE_INVALID")
-    if inventory:
+    if g01_purge:
+        scoped = (all(os.environ.get(key) == "1" for key in (
+            "ZAPRET2_G01_DISPOSABLE_NATIVE", "ZAPRET2_PURGE_DISPOSABLE_GUEST",
+            "ZAPRET2_NATIVE_BUILD_CI")) and os.uname().machine == "amd64" and
+            not os.path.lexists("/root/zapret2-ci-tools/universal-v1"))
+    elif inventory:
         # S04c/S05a share the genuine inventory setup. This mode is never
         # used by the explicit no-cache S05a negative fixture or early-start.
         scoped = all(os.environ.get(key) == "1" for key in (

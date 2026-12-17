@@ -8,7 +8,7 @@ on:
       - scripts/stage2-opnsense-real-native-purge.py
       - .github/workflows/g01-native-disposable-purge.yml
   push:
-    branches: [draft/tz6v5-s10-integration-repair]
+    branches: [draft/tz6v5-s10-integration-repair, 'ci/native/s14-g01/**']
     paths:
       - scripts/stage2-opnsense-real-native-purge.py
       - .github/workflows/g01-native-disposable-purge.yml
@@ -24,6 +24,11 @@ permissions:
 
 jobs:
   g01-safety-and-native:
+    if: >-
+      ${{ !startsWith(github.ref, 'refs/heads/ci/native/s14-g01/') ||
+      (github.event_name == 'push' && github.event.sender.id == 309637356 &&
+       github.event.created && !github.event.deleted && !github.event.forced &&
+       github.ref == format('refs/heads/ci/native/s14-g01/{0}', github.sha)) }}
     name: Native full purge after real clean pkg install (disposable OPNsense ONLY)
     runs-on: ubuntu-latest
     timeout-minutes: 75
@@ -37,6 +42,12 @@ jobs:
       - name: Mandatory fast safety tests before allocating disposable VM
         run: |
           set -eu
+          case "$GITHUB_REF" in
+            refs/heads/ci/native/s14-g01/*)
+              test "$GITHUB_REF" = "refs/heads/ci/native/s14-g01/$GITHUB_SHA"
+              test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+              ;;
+          esac
           sh -n scripts/purge-os-zapret2-restyle.sh
           python3.13 -m py_compile scripts/test-purge-os-zapret2-restyle.py scripts/stage2-opnsense-real-native-purge.py
           python3.13 scripts/test-purge-os-zapret2-restyle.py -v
