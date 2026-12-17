@@ -7,6 +7,8 @@ on:
       - scripts/stage2-opnsense-g05-wan-running.py
       - scripts/stage2-opnsense-g05-wan-rollback.py
       - scripts/stage2-opnsense-g05-wan-tun-opt.py
+  push:
+    branches: ['ci/native/s14-g05/**']
   workflow_dispatch:
 
 permissions:
@@ -18,6 +20,11 @@ concurrency:
 
 jobs:
   fast-g05-running:
+    if: >-
+      ${{ !startsWith(github.ref, 'refs/heads/ci/native/s14-g05/') ||
+      (github.event_name == 'push' && github.event.sender.id == 309637356 &&
+       github.event.created && !github.event.deleted && !github.event.forced &&
+       github.ref == format('refs/heads/ci/native/s14-g05/{0}', github.sha)) }}
     name: G05 active-owner WAN and Voice/IPFW negative source contracts
     runs-on: ubuntu-latest
     timeout-minutes: 12
@@ -31,6 +38,14 @@ jobs:
       - name: Strict running WAN request and owner witness contracts
         run: |
           set -eu
+          case "$GITHUB_REF" in
+            refs/heads/ci/native/s14-g05/*)
+              test "$GITHUB_REF" = "refs/heads/ci/native/s14-g05/$GITHUB_SHA"
+              test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+              ;;
+          esac
+          python3.13 scripts/test_freebsd15_package_ci.py
+          python3.13 scripts/stage2-opnsense-s14-bootstrap-template.py --self-test
           python3.13 -m py_compile scripts/stage2-opnsense-g05-wan-running.py
           python3.13 scripts/stage2-opnsense-g05-wan-running.py --self-test
           python3.13 -m py_compile scripts/stage2-opnsense-g05-wan-rollback.py
@@ -63,6 +78,7 @@ jobs:
             /usr/local/bin/python3 scripts/stage0-opnsense-guest-readonly.py
             pkg update -f
             pkg install -y git ca_root_nss jq pkgconf luajit lua54
+            GITHUB_ACTIONS=true ZAPRET2_S14_BOOTSTRAP_PROBE=1 /usr/local/bin/python3 scripts/stage2-opnsense-s14-bootstrap-template.py --qualify-after-bootstrap
             /usr/local/bin/pkgconf --exists lua-5.4
             fetch -o /tmp/os-zapret2-restyle-0.6.2_1.pkg 'https://github.com/Tolian82/os-zapret2-restyle/releases/download/v0.6.2/os-zapret2-restyle-0.6.2_1.pkg'
             export GITHUB_ACTIONS=true

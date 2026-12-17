@@ -95,6 +95,17 @@ for native_workflow in (
     if re.search(r"\bpkg\s+install[^\n]*\bgmake\b", text(native_workflow)):
         fail(f"unavailable gmake package is still requested: {native_workflow}")
 require(".github/workflows/ci.yml", 'and (has("gmake") | not) and')
+# G05 installs the same immutable predecessor as the running-upgrade
+# campaign. Qualify stock Config/Python after the actual dependency change,
+# before the historic package hook can run. Never move it into the product.
+g05 = text(".github/workflows/g05-native-running-wan-apply.yml")
+stock_gate = ("GITHUB_ACTIONS=true ZAPRET2_S14_BOOTSTRAP_PROBE=1 "
+              "/usr/local/bin/python3 scripts/stage2-opnsense-s14-bootstrap-template.py --qualify-after-bootstrap")
+bootstrap = "pkg install -y git ca_root_nss jq pkgconf luajit lua54"
+install = "/usr/local/bin/python3 scripts/stage2-opnsense-real-native-running-upgrade.py "
+if (g05.count(stock_gate) != 1 or g05.count(bootstrap) != 1 or g05.count(install) != 1 or
+        not g05.index(bootstrap) < g05.index(stock_gate) < g05.index(install)):
+    fail("G05 stock template qualification missing or outside dependency-to-predecessor boundary")
 require("src/opnsense/scripts/OPNsense/Zapret/shared_apply_lock.php", "['/usr/bin/id', '-u']")
 require("scripts/test-shared-apply-lock.sh", 'php -n "$ROOT/scripts/test-shared-apply-uid.php"')
 require("src/opnsense/scripts/OPNsense/Zapret/shared_apply_request.php", 'SharedApplyLifecycleLock::effectiveUid()')
