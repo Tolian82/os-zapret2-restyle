@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import importlib.util
 import os
+import re
+import select
 from pathlib import Path
 import subprocess
 import sys
@@ -449,12 +451,234 @@ class FDPortable(unittest.TestCase):
         self.assertEqual(self.probe(FakeRunner()), mod.FDState.UNKNOWN)
 
 
-def native() -> None:
+# Test-only filesystem-scope census. Do not use absence of a match as
+# production DRAINED: fstat may omit a vnode if libprocstat cannot decode it.
+_FS_HEADER = tuple(HEADER.split())[:-1]
+_FS_ROW = re.compile(r"^.{8} .+ +([0-9]+) +(text|wd|root|tr|mmap|jail|ctty|[0-9]+) +"
+                     r"(0x[0-9a-fA-F]+|0) +([0-9]+) +([0-7]+) +"
+                     r"([0-9]+|0x[0-9a-fA-F]+) *(r|w|rw)? *$", re.ASCII)
+
+
+def _numeric_filesystem_rows(output, device, *, filtered):
+    if not isinstance(output, str) or not 0 < len(output) <= 2 * 1024 * 1024:
+        raise ValueError("UNLINKED_FSTAT_SIZE")
+    lines = output.splitlines()
+    if tuple(lines[0].split()) != _FS_HEADER or len(lines) > 32769:
+        raise ValueError("UNLINKED_FSTAT_HEADER")
+    rows, opaque = [], 0
+    for line in lines[1:]:
+        match = _FS_ROW.fullmatch(line) if len(line) <= 256 else None
+        if match is None:
+            if filtered:
+                raise ValueError("UNLINKED_FSTAT_ROW")
+            # Unfiltered output includes sockets, pipes and opaque vnode
+            # errors. Count, never print or treat these as negative proof.
+            opaque += 1
+            continue
+        pid, fd, dev, ino, mode, size, access = match.groups()
+        if int(ino) >= 1 << 64:
+            raise ValueError("UNLINKED_FSTAT_IDENTITY")
+        if int(dev, 16) != device:
+            if filtered:
+                raise ValueError("UNLINKED_FSTAT_IDENTITY")
+            continue
+        rows.append((int(pid), fd, int(ino)))
+    return rows, opaque
+
+
+def filesystem_rows(output, device):
+    return _numeric_filesystem_rows(output, device, filtered=True)[0]
+
+
+def observed_unlinked_rows(anchor, anchor_fd, device, inode, child_pid, *,
+                           report=lambda opaque: None):
+    # -f filters on the *filesystem*, not a target filename; -m includes
+    # mappings. No PID filter. Preserve a positive control on the same fs.
+    reply = subprocess.run(["/usr/bin/fstat", "-f", "-n", "-v", "-m", str(anchor)],
+                           capture_output=True, text=True, timeout=5, check=False)
+    if reply.returncode != 0 or reply.stderr:
+        raise RuntimeError("UNLINKED_FSTAT_UNQUALIFIED")
+    rows = filesystem_rows(reply.stdout, device)
+    if (os.getpid(), str(anchor_fd), os.fstat(anchor_fd).st_ino) not in rows:
+        raise RuntimeError("UNLINKED_FSTAT_CONTROL_NOT_OBSERVED")
+    filtered = {(pid, fd) for pid, fd, ino in rows if ino == inode}
+    # Compare the same observation with no filesystem filter. In FreeBSD
+    # 15.1 fstat's filtered branch can omit a failed vnode decode silently.
+    raw = subprocess.run(["/usr/bin/fstat", "-n", "-v", "-m"],
+                         capture_output=True, text=True, timeout=5, check=False)
+    if raw.returncode != 0 or raw.stderr:
+        raise RuntimeError("UNLINKED_GLOBAL_FSTAT_UNQUALIFIED")
+    rows, opaque = _numeric_filesystem_rows(raw.stdout, device, filtered=False)
+    if (os.getpid(), str(anchor_fd), os.fstat(anchor_fd).st_ino) not in rows:
+        raise RuntimeError("UNLINKED_GLOBAL_CONTROL_NOT_OBSERVED")
+    report(opaque)
+    if {(pid, fd) for pid, fd, ino in rows if ino == inode} != filtered:
+        raise RuntimeError("UNLINKED_FSTAT_SCOPE_DISAGREES")
+    return filtered
+
+
+def exercise_unlinked(base, observe, receipt=lambda phase: None):
+    """One private file and child, with an FD then mapping-only reference.
+
+    Return observations, not a lifecycle/recovery authorization. The child
+    is ours; it neither touches plugin state nor accesses another process.
+    """
+    code = """import mmap, os, sys
+fd = os.open(sys.argv[1], os.O_RDWR | os.O_NOFOLLOW)
+print('OPEN', fd, flush=True)
+if sys.stdin.readline().strip() != 'map':
+    raise SystemExit(2)
+view = mmap.mmap(fd, 0, access=mmap.ACCESS_READ, trackfd=False)
+os.close(fd)
+if view[0] != 65:
+    raise SystemExit(2)
+print('MAPPED', flush=True)
+if sys.stdin.readline().strip() != 'unmap':
+    raise SystemExit(2)
+view.close()
+print('UNMAPPED', flush=True)
+if sys.stdin.readline().strip() != 'exit':
+    raise SystemExit(2)
+"""
+    with tempfile.TemporaryDirectory(prefix="p2b-unlinked-", dir=base) as dirname:
+        anchor = Path(dirname)
+        target = anchor / "segment.txt"
+        target.write_bytes(b"A" * 4096)
+        target.chmod(0o600)
+        original = target.stat()
+        anchor_fd = os.open(anchor, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            if os.fstat(anchor_fd).st_dev != original.st_dev:
+                raise RuntimeError("UNLINKED_FSTAT_CONTROL_DEVICE")
+            child = subprocess.Popen([sys.executable, "-c", code, str(target)],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                text=True)
+            def read_reply():
+                if not select.select([child.stdout], [], [], 5)[0]:
+                    raise RuntimeError("UNLINKED_CHILD_TIMEOUT")
+                return child.stdout.readline().strip()
+            def send(command, expected):
+                child.stdin.write(command + "\n")
+                child.stdin.flush()
+                if read_reply() != expected:
+                    raise RuntimeError("UNLINKED_CHILD_TRANSITION_REFUSED")
+            def check(expected, reason):
+                if child.poll() is not None:
+                    raise RuntimeError("UNLINKED_CHILD_EXITED")
+                observed = observe(anchor, anchor_fd, original.st_dev,
+                                   original.st_ino, child.pid)
+                if observed != expected:
+                    raise RuntimeError(reason)
+            try:
+                opened = read_reply().split()
+                if len(opened) != 2 or opened[0] != "OPEN" or not opened[1].isdigit():
+                    raise RuntimeError("UNLINKED_CHILD_NOT_OPEN")
+                held = {(child.pid, opened[1])}
+                check(held, "UNLINKED_NAMED_FD_NOT_OBSERVED")
+                receipt("NAMED_FD_VISIBLE")
+                target.unlink()
+                os.fsync(anchor_fd)
+                if os.path.lexists(target):
+                    raise RuntimeError("UNLINKED_PATH_STILL_PRESENT")
+                check(held, "UNLINKED_HELD_FD_NOT_OBSERVED")
+                receipt("UNLINKED_FD_VISIBLE")
+                send("map", "MAPPED")
+                check({(child.pid, "mmap")}, "UNLINKED_MMAP_ONLY_NOT_OBSERVED")
+                receipt("UNLINKED_MMAP_ONLY_VISIBLE")
+                send("unmap", "UNMAPPED")
+                check(set(), "UNLINKED_CLOSED_REFERENCE_STILL_OBSERVED")
+                receipt("UNLINKED_NO_MATCH_AFTER_UNMAP")
+                child.stdin.write("exit\n")
+                child.stdin.flush()
+                child.communicate(timeout=5)
+                if child.returncode != 0:
+                    raise RuntimeError("UNLINKED_CHILD_EXIT_REFUSED")
+            finally:
+                if child.poll() is None:
+                    child.kill()
+                    child.communicate(timeout=5)
+        finally:
+            os.close(anchor_fd)
+
+
+class UnlinkedPortable(unittest.TestCase):
+    def test_filesystem_rows_requires_exact_numeric_scope(self):
+        header = " ".join(_FS_HEADER) + "\n"
+        rows = ("root     python 3      123    4  0x20  99 100600 4096 rw\n"
+                "root     python 3      123 mmap  0x20  99 100600 4096 r\n"
+                "root     init            1 root  0x20   2 40755 512  \n")
+        self.assertEqual(filesystem_rows(header + rows, 0x20),
+                         [(123, "4", 99), (123, "mmap", 99), (1, "root", 2)])
+        global_rows, opaque = _numeric_filesystem_rows(
+            header + rows + "root     other 124 5 0x21 88 100600 4096 r\n"
+            + "root     pipe 124 6 * pipe opaque\n", 0x20, filtered=False)
+        self.assertEqual(global_rows, filesystem_rows(header + rows, 0x20))
+        self.assertEqual(opaque, 1)
+        for invalid in (HEADER + rows, header + rows.replace("0x20", "0x21"),
+                        header + rows + "unreadable vnode\n", header + "x" * (2 * 1024 * 1024)):
+            with self.subTest(case=len(invalid)), self.assertRaises(ValueError):
+                filesystem_rows(invalid, 0x20)
+
+    def test_filesystem_observation_requires_positive_control_and_clean_command(self):
+        with tempfile.TemporaryDirectory() as dirname:
+            anchor = Path(dirname)
+            fd = os.open(anchor, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                info = os.fstat(fd)
+                header = " ".join(_FS_HEADER) + "\n"
+                row = f"root     python {os.getpid()} {fd} {info.st_dev:#x} {info.st_ino} 40700 512 r\n"
+                args = ["/usr/bin/fstat", "-f", "-n", "-v", "-m", str(anchor)]
+                global_args = ["/usr/bin/fstat", "-n", "-v", "-m"]
+                good = subprocess.CompletedProcess(args,0,header+row,"")
+                global_good = subprocess.CompletedProcess(global_args,0,header+row,"")
+                cases = (
+                    ([good, global_good], None),
+                    ([subprocess.CompletedProcess(args,0,header,"")], "CONTROL_NOT_OBSERVED"),
+                    ([subprocess.CompletedProcess(args,0,header+row,"partial warning")], "UNQUALIFIED"),
+                    ([subprocess.CompletedProcess(args,1,header+row,"")], "UNQUALIFIED"),
+                    ([good, subprocess.CompletedProcess(global_args,0,header,"")], "GLOBAL_CONTROL_NOT_OBSERVED"),
+                    ([good, subprocess.CompletedProcess(global_args,0,header+row+row.replace(str(info.st_ino)+" 40700",str(info.st_ino+1)+" 40700"),"")], "SCOPE_DISAGREES"),
+                )
+                for replies, expected in cases:
+                    with self.subTest(expected=expected), mock.patch.object(subprocess,"run",side_effect=replies) as runner:
+                        if expected:
+                            with self.assertRaisesRegex(RuntimeError, expected):
+                                observed_unlinked_rows(anchor, fd, info.st_dev, info.st_ino + 1, 123)
+                        else:
+                            self.assertEqual(observed_unlinked_rows(anchor, fd, info.st_dev, info.st_ino + 1, 123), set())
+                        self.assertEqual(runner.call_args_list, [mock.call(a,capture_output=True,text=True,timeout=5,check=False) for a in (args,global_args)[:len(replies)]])
+            finally:
+                os.close(fd)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "portable Linux /proc fixture")
+    def test_actual_child_unlink_and_mapping_only_lifecycle(self):
+        # Only the test-owned child is inspected; this is NOT a FreeBSD
+        # all-process census. It checks the real fixture transition ordering.
+        def observe(anchor, anchor_fd, device, inode, child_pid):
+            found = set()
+            for fd in (Path("/proc") / str(child_pid) / "fd").iterdir():
+                info = fd.stat()
+                if (info.st_dev, info.st_ino) == (device, inode):
+                    found.add((child_pid, fd.name))
+            for row in (Path("/proc") / str(child_pid) / "maps").read_text().splitlines():
+                fields = row.split(maxsplit=5)
+                major, minor = (int(x, 16) for x in fields[3].split(":"))
+                if (os.makedev(major, minor), int(fields[4])) == (device, inode):
+                    found.add((child_pid, "mmap"))
+            return found
+        exercise_unlinked(None, observe)
+
+
+def require_native() -> None:
     if not (sys.platform.startswith("freebsd") and os.geteuid() == 0 and
             os.environ.get("GITHUB_ACTIONS") == "true" and
             os.environ.get("ZAPRET_P2B_DISPOSABLE") == "1" and
             Path("/usr/local/opnsense").is_dir()):
         raise RuntimeError("P2B_DISPOSABLE_OPNSENSE_GUEST_REQUIRED")
+
+
+def native() -> None:
+    require_native()
     code = """import sys
 f = open(sys.argv[1], 'ab', buffering=0)
 print('OPEN', flush=True)
@@ -545,10 +769,37 @@ sys.stdin.readline()
     print("P2B_NATIVE_FSTAT=PASS_FREEBSD_ALL_PID_HISTORICAL_WRITER_FD_CLOSED", flush=True)
 
 
+def native_unlinked() -> None:
+    require_native()
+    vm = subprocess.run(["/sbin/sysctl", "-n", "kern.vm_guest"],
+                        capture_output=True, text=True, timeout=5, check=False)
+    if (os.uname().machine != "amd64" or not os.uname().release.startswith("15.") or
+            os.path.lexists("/root/zapret2-ci-tools/universal-v1") or
+            vm.returncode != 0 or vm.stderr or vm.stdout.strip().lower() in ("", "none", "unknown") or
+            sys.version_info < (3, 13)):
+        raise RuntimeError("P2B_UNLINKED_DISPOSABLE_GUEST_REQUIRED")
+    fs = subprocess.run(["/bin/df", "-T", "/var/db"], capture_output=True,
+                        text=True, timeout=5, check=False)
+    rows = fs.stdout.splitlines()
+    if (fs.returncode != 0 or fs.stderr or len(rows) != 2 or
+            len(rows[1].split()) < 2 or rows[1].split()[1] not in ("ufs", "zfs")):
+        raise RuntimeError("P2B_UNLINKED_FILESYSTEM_UNQUALIFIED")
+    print("P2B_UNLINKED_FILESYSTEM=" + rows[1].split()[1], flush=True)
+    def observe(*args):
+        return observed_unlinked_rows(*args, report=lambda n: print(
+            "P2B_UNLINKED_GLOBAL_OPAQUE_ROWS=" + str(n), flush=True))
+    exercise_unlinked("/var/db", observe,
+                      lambda phase: print("P2B_UNLINKED_PHASE=" + phase, flush=True))
+    print("P2B_UNLINKED_NATIVE_OBSERVATION=PASS_NAMED_FD_UNLINKED_FD_MMAP_ONLY_NO_MATCH", flush=True)
+    print("P2B_UNLINKED_RECOVERY_AUTHORIZATION=NONE", flush=True)
+
+
 if __name__ == "__main__":
     if sys.argv[1:] == ["--native"]:
         native()
+    elif sys.argv[1:] == ["--native-unlinked"]:
+        native_unlinked()
     elif sys.argv[1:] in ([], ["--self-test"]):
         unittest.main(argv=[sys.argv[0]], verbosity=2)
     else:
-        raise SystemExit("usage: --self-test | --native")
+        raise SystemExit("usage: --self-test | --native | --native-unlinked")
