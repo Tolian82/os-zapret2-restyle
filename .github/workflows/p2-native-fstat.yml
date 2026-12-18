@@ -7,6 +7,8 @@ on:
       - scripts/test-auto-detect-fd.py
       - .github/workflows/p2-native-fstat.yml
   workflow_dispatch:
+  push:
+    branches: ['ci/native/s14-directory-generation/**']
 
 permissions:
   contents: read
@@ -17,6 +19,11 @@ concurrency:
 
 jobs:
   fast:
+    if: >-
+      ${{ !startsWith(github.ref, 'refs/heads/ci/native/s14-directory-generation/') ||
+      (github.event_name == 'push' && github.event.sender.id == 309637356 &&
+       github.event.created && !github.event.deleted && !github.event.forced &&
+       github.ref == format('refs/heads/ci/native/s14-directory-generation/{0}', github.sha)) }}
     name: P2b portable FD parser and unsafe-host refusal
     runs-on: ubuntu-latest
     timeout-minutes: 4
@@ -39,7 +46,25 @@ jobs:
           fi
           grep -F P2B_DISPOSABLE_OPNSENSE_GUEST_REQUIRED "${RUNNER_TEMP}/p2b-off-target.log"
 
+      - name: Directory generation diagnostic portable qualification
+        if: startsWith(github.ref, 'refs/heads/ci/native/s14-directory-generation/')
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF" = "refs/heads/ci/native/s14-directory-generation/$GITHUB_SHA"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          python3.13 -m py_compile scripts/test-s14-directory-generation-native.py
+          python3.13 scripts/test-s14-directory-generation-native.py --self-test
+          for fs in ufs zfs; do
+            if GITHUB_ACTIONS=true ZAPRET_P2B_DISPOSABLE=1 python3.13 scripts/test-s14-directory-generation-native.py --native "$fs" >"${RUNNER_TEMP}/s14-generation-$fs.log" 2>&1; then
+              echo '::error::Non-FreeBSD attempted directory generation evidence'
+              exit 1
+            fi
+            grep -F 'RuntimeError: S14_DISPOSABLE_NATIVE_REQUIRED' "${RUNNER_TEMP}/s14-generation-$fs.log"
+          done
+
   native:
+    if: ${{ !startsWith(github.ref, 'refs/heads/ci/native/s14-directory-generation/') }}
     needs: fast
     name: One OPNsense 26.7 kernel fstat held/open/closed/reaped FD witness
     runs-on: ubuntu-latest
@@ -82,3 +107,61 @@ jobs:
         run: |
           echo P2B_SCOPE=NATIVE_FREEBSD_FSTAT_HELD_CLOSED_AND_PID_EXIT_ONLY
           echo P2B_NOT_CLAIMED=Genuine_dvtws2_generation_owner_or_production_pending_ack
+
+  directory-generation:
+    if: startsWith(github.ref, 'refs/heads/ci/native/s14-directory-generation/')
+    needs: fast
+    name: S14 directory generation ${{ matrix.filesystem }} (feasibility only)
+    strategy:
+      fail-fast: false
+      matrix:
+        filesystem: [ufs, zfs]
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - name: Fail fast if disposable QEMU host cannot start
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! sudo test -c /dev/kvm; then
+            echo '::error::KVM unavailable; native fstat NOT TESTED'
+            exit 1
+          fi
+          if command -v qemu-system-x86_64 >/dev/null 2>&1 && command -v qemu-img >/dev/null 2>&1; then
+            echo P2B_QEMU=already_available
+          elif ! timeout 8 getent ahostsv4 azure.archive.ubuntu.com >/dev/null; then
+            echo '::error::VM dependency mirror unavailable; native fstat NOT TESTED'
+            exit 1
+          fi
+          echo 'Acquire::Retries "0"; Acquire::http::Timeout "15"; Acquire::https::Timeout "15";' |
+            sudo tee /etc/apt/apt.conf.d/99p2b-network >/dev/null
+      - name: Verify exact focused checkout
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF" = "refs/heads/ci/native/s14-directory-generation/$GITHUB_SHA"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - name: Observe actual directory identity across erase and ZFS remount
+        uses: vmactions/opnsense-vm@abaa977e3dbc77a0d1eeed4d82c8d9914b018235
+        with:
+          release: "26.7"
+          sync: rsync
+          copyback: false
+          cpu: 2
+          mem: 4096
+          cache-after-prepare: true
+          run: |
+            set -eu
+            /usr/local/bin/python3 scripts/stage0-opnsense-guest-readonly.py
+            export GITHUB_ACTIONS=true ZAPRET_P2B_DISPOSABLE=1
+            export ZAPRET2_NATIVE_BUILD_CI=1 ZAPRET2_S13_C3_ZFS_DISPOSABLE=1
+            export ZAPRET2_NATIVE_PROJECT_SHA="${{ github.sha }}"
+            /usr/local/bin/python3 scripts/test-s14-directory-generation-native.py --native '${{ matrix.filesystem }}'
+      - name: Record exact diagnostic scope
+        shell: bash
+        run: |
+          echo S14_SCOPE=DIRECTORY_GENERATION_FEASIBILITY_ONLY
+          echo S14_NOT_CLAIMED=Actual_reboot_or_production_recovery_authority
