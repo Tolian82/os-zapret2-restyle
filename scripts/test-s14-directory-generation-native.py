@@ -5,6 +5,7 @@ import json
 import os
 import re
 import stat
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -187,6 +188,144 @@ def native(expected_fs):
     print('S14_DIRECTORY_GENERATION_ZFS_TEARDOWN=PASS', flush=True)
 
 
+def check_boot_record(record, sha, fs, boot):
+    if (type(record) is not dict or set(record) != {'sha', 'fs', 'boot', 'guid', 'parent', 'root'} or
+            record['sha'] != sha or record['fs'] != fs or
+            type(record['boot']) is not str or record['boot'] == boot or
+            not record['boot'] or not boot):
+        raise RuntimeError('S14_BOOT_RECORD_REFUSED')
+    guid = record['guid']
+    if (fs == 'ufs' and guid is not None) or (fs == 'zfs' and (
+            type(guid) is not str or not re.fullmatch(r'[1-9][0-9]{0,19}', guid) or int(guid) >= 2**64)):
+        raise RuntimeError('S14_BOOT_GUID_REFUSED')
+    for key in ('parent', 'root'):
+        pin = record[key]
+        if (type(pin) is not list or len(pin) != 4 or
+                any(type(x) is not int or not 0 < x < 2**64 for x in pin)):
+            raise RuntimeError('S14_BOOT_PIN_REFUSED')
+    if record['parent'][0] != record['root'][0] or record['parent'][1] == record['root'][1]:
+        raise RuntimeError('S14_BOOT_PIN_REFUSED')
+
+
+def boot_fixture(fs, prepare):
+    require_native()
+    spec = importlib.util.spec_from_file_location(
+        's13_c3_boot_fixture', Path(__file__).with_name('test-s13-c3-p1-reboot-native.py'))
+    fixture = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(fixture)
+    fixture.zfs.require_native()
+    sha = os.environ['ZAPRET2_NATIVE_PROJECT_SHA']
+    if fs not in ('ufs', 'zfs'):
+        raise RuntimeError('S14_FILESYSTEM_UNQUALIFIED')
+    base = Path('/var/db/s14-genboot-' + sha[:16] + '-' + fs)
+    pool = 's14gb' + sha[:16]
+    image = base / 'private-md.img'
+    mount = base / 'volume' if fs == 'zfs' else base
+    parent = mount / 'parent'
+    root = parent / 'producer'
+    record_path = base / 'record.json'
+    boot = fixture.boot_identity()
+    call = fixture.zfs.call
+    md = None
+    imported = False
+    if prepare:
+        base.mkdir(mode=0o700)
+    elif (base.is_symlink() or not base.is_dir() or base.stat().st_uid != 0 or
+          stat.S_IMODE(base.stat().st_mode) != 0o700 or record_path.is_symlink() or
+          not record_path.is_file() or record_path.stat().st_uid != 0 or
+          stat.S_IMODE(record_path.stat().st_mode) != 0o600 or record_path.stat().st_size > 4096):
+        raise RuntimeError('S14_BOOT_PRIVATE_RECORD_REFUSED')
+    if not prepare:
+        record = json.loads(record_path.read_bytes())
+        check_boot_record(record, sha, fs, boot)
+    try:
+        if fs == 'zfs':
+            if prepare:
+                with image.open('xb') as f:
+                    f.truncate(512 * 1024 * 1024)
+                image.chmod(0o600)
+            elif (image.is_symlink() or not image.is_file() or image.stat().st_uid != 0 or
+                  stat.S_IMODE(image.stat().st_mode) != 0o600 or image.stat().st_size != 512 * 1024 * 1024):
+                raise RuntimeError('S14_BOOT_PRIVATE_IMAGE_REFUSED')
+            md = call('/sbin/mdconfig', '-a', '-t', 'vnode', '-f', str(image), timeout=20)
+            if not re.fullmatch(r'md[0-9]+', md):
+                raise RuntimeError('S14_BOOT_PRIVATE_MD_REFUSED')
+            if prepare:
+                call('/sbin/zpool', 'create', '-o', 'cachefile=none', '-O', 'atime=off',
+                     '-m', str(mount), pool, '/dev/' + md)
+                imported = True
+            else:
+                call('/sbin/zpool', 'import', '-d', '/dev/' + md, record['guid'])
+                # Refuse unknown pool ownership; never destroy on name/GUID mismatch.
+                if call('/sbin/zpool', 'get', '-H', '-o', 'value', 'guid', pool) != record['guid']:
+                    raise RuntimeError('S14_BOOT_POOL_GUID_REFUSED')
+                imported = True
+            guid = call('/sbin/zpool', 'get', '-H', '-o', 'value', 'guid', pool)
+        else:
+            guid = None
+        if fixture.zfs.filesystem(mount) != fs:
+            raise RuntimeError('S14_FILESYSTEM_UNQUALIFIED')
+        if prepare:
+            parent.mkdir(mode=0o700)
+            root.mkdir(mode=0o700)
+            marker = root / 'worker.lock'
+            marker.touch(mode=0o600)
+            record = {'sha': sha, 'fs': fs, 'boot': boot, 'guid': guid,
+                      'parent': list(path_generation(parent)), 'root': list(path_generation(root))}
+            # Persist the original directory identity BEFORE the last unlink.
+            with record_path.open('xb') as f:
+                os.fchmod(f.fileno(), 0o600)
+                f.write(json.dumps(record, sort_keys=True).encode())
+                f.flush()
+                os.fsync(f.fileno())
+            os.sync()
+            fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                if list(descriptor_generation(fd)) != record['root']:
+                    raise RuntimeError('S14_BOOT_PRE_UNLINK_DRIFT')
+                os.unlink(marker.name, dir_fd=fd)
+                os.fsync(fd)
+                if list(descriptor_generation(fd)) != record['root'] or list(root.iterdir()):
+                    raise RuntimeError('S14_BOOT_POST_UNLINK_DRIFT')
+            finally:
+                os.close(fd)
+            os.sync()
+            print('S14_DIRECTORY_BOOT_PREPARED=' + fs, flush=True)
+        else:
+            before_parent, before_root = tuple(record['parent']), tuple(record['root'])
+            actual_parent, actual_root = path_generation(parent), path_generation(root)
+            parent_device = same_object(before_parent, actual_parent)
+            root_device = same_object(before_root, actual_root)
+            if list(root.iterdir()):
+                raise RuntimeError('S14_BOOT_ROOT_NOT_EMPTY')
+            # Real same-path empty replacement: keep the original inode alive.
+            parked = parent / 'original'
+            root.rename(parked)
+            root.mkdir(mode=0o700)
+            replacement = path_generation(root)
+            if replacement == actual_root or path_generation(parked) != actual_root:
+                raise RuntimeError('S14_BOOT_REPLACEMENT_NOT_DISTINCT')
+            root.rmdir()
+            parked.rmdir()
+            parent.rmdir()
+            print('S14_DIRECTORY_BOOT=' + json.dumps({
+                'filesystem': fs, 'actual_reboot': True, 'object_stable': True,
+                'device_stable': parent_device and root_device,
+                'empty_replacement_distinct': True, 'same_inode_reuse_observed': False,
+                'recovery_authorization': 'NONE'}, sort_keys=True), flush=True)
+    finally:
+        if imported:
+            call('/sbin/zpool', 'export' if prepare else 'destroy', pool, timeout=30)
+        # On ambiguous import ownership leave resources fenced in disposable VM.
+        if md is not None and imported:
+            call('/sbin/mdconfig', '-d', '-u', md[2:], timeout=20)
+    if not prepare:
+        shutil.rmtree(base)
+        print('S14_DIRECTORY_BOOT_TEARDOWN=PASS:' + fs, flush=True)
+    else:
+        os.sync()
+
+
 class GenerationTest(unittest.TestCase):
     def image(self, **kw):
         return SimpleNamespace(**({'st_mode': stat.S_IFDIR | 0o700, 'st_dev': 1,
@@ -257,10 +396,30 @@ class GenerationTest(unittest.TestCase):
                 same_object((1, 2, 3, 4), changed)
 
 
+    def test_boot_record_exact_and_distinct(self):
+        row = {'sha': 'a'*40, 'fs': 'zfs', 'boot': 'old', 'guid': '123',
+               'parent': [1, 2, 3, 4], 'root': [1, 5, 6, 7]}
+        check_boot_record(row, 'a'*40, 'zfs', 'new')
+        for changed in ({'boot': 'new'}, {'sha': 'b'*40}, {'fs': 'ufs'},
+                        {'guid': '0'}, {'guid': str(2**64)}, {'root': [1, 2, 6, 7]},
+                        {'root': [9, 5, 6, 7]}, {'root': [1, 5, True, 7]}, {'extra': 1}):
+            with self.subTest(changed=changed), self.assertRaises(RuntimeError):
+                check_boot_record(row | changed, 'a'*40, 'zfs', 'new')
+
+    def test_boot_ufs_no_guid(self):
+        row = {'sha': 'a'*40, 'fs': 'ufs', 'boot': 'old', 'guid': None,
+               'parent': [1, 2, 3, 4], 'root': [1, 5, 6, 7]}
+        check_boot_record(row, 'a'*40, 'ufs', 'new')
+        with self.assertRaises(RuntimeError):
+            check_boot_record(row | {'guid': '123'}, 'a'*40, 'ufs', 'new')
+
+
 if __name__ == '__main__':
     if sys.argv[1:] in (['--native', 'ufs'], ['--native', 'zfs']):
         native(sys.argv[2])
+    elif len(sys.argv) == 3 and sys.argv[1] in ('--boot-prepare', '--boot-check'):
+        boot_fixture(sys.argv[2], sys.argv[1] == '--boot-prepare')
     elif sys.argv[1:] == ['--self-test']:
         unittest.main(argv=[sys.argv[0]], verbosity=2)
     else:
-        raise SystemExit('usage: --self-test | --native ufs|zfs')
+        raise SystemExit('usage: --self-test | --native/--boot-prepare/--boot-check ufs|zfs')

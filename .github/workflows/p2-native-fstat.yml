@@ -56,11 +56,13 @@ jobs:
           python3.13 -m py_compile scripts/test-s14-directory-generation-native.py
           python3.13 scripts/test-s14-directory-generation-native.py --self-test
           for fs in ufs zfs; do
-            if GITHUB_ACTIONS=true ZAPRET_P2B_DISPOSABLE=1 python3.13 scripts/test-s14-directory-generation-native.py --native "$fs" >"${RUNNER_TEMP}/s14-generation-$fs.log" 2>&1; then
-              echo '::error::Non-FreeBSD attempted directory generation evidence'
-              exit 1
-            fi
-            grep -F 'RuntimeError: S14_DISPOSABLE_NATIVE_REQUIRED' "${RUNNER_TEMP}/s14-generation-$fs.log"
+            for phase in --boot-prepare --boot-check; do
+              if GITHUB_ACTIONS=true ZAPRET_P2B_DISPOSABLE=1 python3.13 scripts/test-s14-directory-generation-native.py "$phase" "$fs" >"${RUNNER_TEMP}/s14-generation-$fs.log" 2>&1; then
+                echo '::error::Non-FreeBSD attempted directory generation evidence'
+                exit 1
+              fi
+              grep -F 'RuntimeError: S14_DISPOSABLE_NATIVE_REQUIRED' "${RUNNER_TEMP}/s14-generation-$fs.log"
+            done
           done
 
   native:
@@ -111,13 +113,13 @@ jobs:
   directory-generation:
     if: startsWith(github.ref, 'refs/heads/ci/native/s14-directory-generation/')
     needs: fast
-    name: S14 directory generation ${{ matrix.filesystem }} (feasibility only)
+    name: S14 directory generation ${{ matrix.filesystem }} genuine reboot (feasibility only)
     strategy:
       fail-fast: false
       matrix:
         filesystem: [ufs, zfs]
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v6
         with:
@@ -144,24 +146,32 @@ jobs:
           set -euo pipefail
           test "$GITHUB_REF" = "refs/heads/ci/native/s14-directory-generation/$GITHUB_SHA"
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-      - name: Observe actual directory identity across erase and ZFS remount
+      - name: Observe directory identity across genuine persisted guest reboot
         uses: vmactions/opnsense-vm@abaa977e3dbc77a0d1eeed4d82c8d9914b018235
         with:
           release: "26.7"
-          sync: rsync
+          sync: tar
           copyback: false
           cpu: 2
           mem: 4096
           cache-after-prepare: true
+          cache-after-prepare-key-suffix: s14-genboot-${{ matrix.filesystem }}-${{ github.sha }}
+          prepare: |
+            set -eu
+            /usr/local/bin/python3 scripts/stage0-opnsense-guest-readonly.py
+            export GITHUB_ACTIONS=true ZAPRET_P2B_DISPOSABLE=1
+            export ZAPRET2_NATIVE_BUILD_CI=1 ZAPRET2_S13_C3_ZFS_DISPOSABLE=1
+            export ZAPRET2_NATIVE_PROJECT_SHA="${{ github.sha }}"
+            /usr/local/bin/python3 scripts/test-s14-directory-generation-native.py --boot-prepare '${{ matrix.filesystem }}'
           run: |
             set -eu
             /usr/local/bin/python3 scripts/stage0-opnsense-guest-readonly.py
             export GITHUB_ACTIONS=true ZAPRET_P2B_DISPOSABLE=1
             export ZAPRET2_NATIVE_BUILD_CI=1 ZAPRET2_S13_C3_ZFS_DISPOSABLE=1
             export ZAPRET2_NATIVE_PROJECT_SHA="${{ github.sha }}"
-            /usr/local/bin/python3 scripts/test-s14-directory-generation-native.py --native '${{ matrix.filesystem }}'
+            /usr/local/bin/python3 scripts/test-s14-directory-generation-native.py --boot-check '${{ matrix.filesystem }}'
       - name: Record exact diagnostic scope
         shell: bash
         run: |
           echo S14_SCOPE=DIRECTORY_GENERATION_FEASIBILITY_ONLY
-          echo S14_NOT_CLAIMED=Actual_reboot_or_production_recovery_authority
+          echo S14_NOT_CLAIMED=Unexpected_power_loss_or_production_recovery_authority
