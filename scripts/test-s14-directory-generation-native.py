@@ -3,6 +3,7 @@
 import importlib.util
 import json
 import os
+import re
 import stat
 import subprocess
 import sys
@@ -10,15 +11,55 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 
-def generation(info):
+def basic(info):
     g = getattr(info, 'st_gen', None)
-    birth = getattr(info, 'st_birthtime_ns', None)
-    if (not stat.S_ISDIR(info.st_mode) or type(g) is not int or
-            not 0 < g < 2**64 or type(birth) is not int or not 0 < birth < 2**64):
+    if (not stat.S_ISDIR(info.st_mode) or type(g) is not int or not 0 < g < 2**64):
         raise RuntimeError('S14_DIRECTORY_GENERATION_UNQUALIFIED')
-    return (info.st_dev, info.st_ino, g, birth)
+    return (info.st_dev, info.st_ino, g)
+
+
+def generation(info, raw):
+    # CPython 3.13 BSD exposes only float st_birthtime. stat(1) formats
+    # seconds and nanoseconds separately; never round through a float.
+    m = re.fullmatch(rb'([0-9]{1,20}) ([0-9]{1,20}) ([0-9]{1,20}) ([0-9]{1,11})\.([0-9]{9})\n', raw)
+    if not m:
+        raise RuntimeError('S14_NATIVE_STAT_FORMAT_REFUSED')
+    dev, ino, gen, sec, ns = map(int, m.groups())
+    birth = sec * 10**9 + ns
+    if not (0 < sec and 0 < birth < 2**64):
+        raise RuntimeError('S14_NATIVE_BIRTH_UNQUALIFIED')
+    if (dev, ino, gen) != basic(info):
+        raise RuntimeError('S14_NATIVE_STAT_PYTHON_MISMATCH')
+    return (dev, ino, gen, birth)
+
+
+def descriptor_generation(fd):
+    before = os.fstat(fd)
+    # No pathname operands: FreeBSD stat(1) calls fstat(STDIN_FILENO).
+    result = subprocess.run(['/usr/bin/stat', '-f', '%Ud %Ui %Uv %.9FB'],
+                            stdin=fd, capture_output=True, timeout=5,
+                            env={'LC_ALL': 'C', 'PATH': '/usr/bin:/bin'})
+    if result.returncode or result.stderr:
+        raise RuntimeError('S14_NATIVE_STAT_COMMAND_REFUSED')
+    pin = generation(before, result.stdout)
+    if generation(os.fstat(fd), result.stdout) != pin:
+        raise RuntimeError('S14_NATIVE_STAT_DESCRIPTOR_CHANGED')
+    return pin
+
+
+def path_generation(path, *, dir_fd=None):
+    before = basic(os.stat(path, dir_fd=dir_fd, follow_symlinks=False))
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
+    try:
+        pin = descriptor_generation(fd)
+        if pin[:3] != before or basic(os.stat(path, dir_fd=dir_fd, follow_symlinks=False)) != before:
+            raise RuntimeError('S14_NATIVE_STAT_PATH_CHANGED')
+        return pin
+    finally:
+        os.close(fd)
 
 
 def require_native():
@@ -61,11 +102,11 @@ def probe(base, expected_fs, command, remount=None):
         pfd = os.open(parent, flags)
         fd = os.open(root.name, flags, dir_fd=pfd)
         try:
-            ppin, pin = generation(os.fstat(pfd)), generation(os.fstat(fd))
+            ppin, pin = descriptor_generation(pfd), descriptor_generation(fd)
             def check():
-                if (generation(parent.lstat()) != ppin or generation(os.fstat(pfd)) != ppin or
-                        generation(root.lstat()) != pin or generation(os.fstat(fd)) != pin or
-                        generation(os.stat(root.name, dir_fd=pfd, follow_symlinks=False)) != pin):
+                if (path_generation(parent) != ppin or descriptor_generation(pfd) != ppin or
+                        path_generation(root) != pin or descriptor_generation(fd) != pin or
+                        path_generation(root.name, dir_fd=pfd) != pin):
                     raise RuntimeError('S14_GENERATION_CHANGED_DURING_MUTATION')
             check()
             for name in ('inbox.txt', 'debug.log', 'pending', 'worker.lock'):
@@ -85,7 +126,7 @@ def probe(base, expected_fs, command, remount=None):
             remount()
             if command(['/bin/df', '-T', str(root)]).splitlines()[-1].split()[1] != expected_fs:
                 raise RuntimeError('S14_REMOUNT_FILESYSTEM_UNQUALIFIED')
-            new_ppin, new_pin = generation(parent.lstat()), generation(root.lstat())
+            new_ppin, new_pin = path_generation(parent), path_generation(root)
             if list(root.iterdir()):
                 raise RuntimeError('S14_REMOUNT_EMPTY_ROOT_CHANGED')
             parent_dev = same_object(ppin, new_ppin)
@@ -96,8 +137,8 @@ def probe(base, expected_fs, command, remount=None):
             try:
                 fd = os.open(root.name, flags, dir_fd=pfd)
                 try:
-                    if (generation(os.fstat(pfd)) != new_ppin or
-                            generation(os.fstat(fd)) != new_pin):
+                    if (descriptor_generation(pfd) != new_ppin or
+                            descriptor_generation(fd) != new_pin):
                         raise RuntimeError('S14_REMOUNT_DESCRIPTOR_MISMATCH')
                 finally:
                     os.close(fd)
@@ -109,7 +150,7 @@ def probe(base, expected_fs, command, remount=None):
         for _ in range(1024):
             root.mkdir()
             try:
-                actual = generation(root.lstat())
+                actual = path_generation(root)
                 if actual == pin:
                     raise RuntimeError('S14_GENERATION_REPLACEMENT_COLLISION')
                 if actual[:2] == pin[:2]:
@@ -149,27 +190,62 @@ def native(expected_fs):
 class GenerationTest(unittest.TestCase):
     def image(self, **kw):
         return SimpleNamespace(**({'st_mode': stat.S_IFDIR | 0o700, 'st_dev': 1,
-                                   'st_ino': 2, 'st_gen': 3, 'st_birthtime_ns': 4} | kw))
+                                   'st_ino': 2, 'st_gen': 3} | kw))
 
     def test_exact(self):
-        self.assertEqual(generation(self.image()), (1, 2, 3, 4))
+        self.assertEqual(generation(self.image(), b'1 2 3 1700000000.000000004\n'), (1, 2, 3, 1700000000000000004))
 
     def test_missing_or_invalid_generation(self):
         for g in (None, True, 0, -1, 2**64, '3'):
             with self.subTest(g=g), self.assertRaises(RuntimeError):
-                generation(self.image(st_gen=g))
+                generation(self.image(st_gen=g), b'1 2 3 1700000000.000000004\n')
 
     def test_missing_or_invalid_birth(self):
-        for b in (None, True, 0, -1, 2**64, 4.0):
-            with self.subTest(b=b), self.assertRaises(RuntimeError):
-                generation(self.image(st_birthtime_ns=b))
+        for raw in (b'', b'1 2 3 0.000000000\n', b'1 2 3 -1.000000000\n',
+                    b'1 2 3 1700000000.4\n', b'1 2 3 1700000000.000000004\nextra',
+                    b'1 2 3 99999999999.999999999\n'):
+            with self.subTest(raw=raw), self.assertRaises(RuntimeError):
+                generation(self.image(), raw)
 
     def test_wrong_type(self):
         with self.assertRaises(RuntimeError):
-            generation(self.image(st_mode=stat.S_IFREG | 0o600))
+            generation(self.image(st_mode=stat.S_IFREG | 0o600), b'1 2 3 1700000000.000000004\n')
 
     def test_reused_inode_is_distinct(self):
-        self.assertNotEqual(generation(self.image()), generation(self.image(st_gen=4)))
+        self.assertNotEqual(generation(self.image(), b'1 2 3 1700000000.000000004\n'),
+                            generation(self.image(st_gen=4), b'1 2 4 1700000000.000000004\n'))
+
+    def test_exact_nanoseconds_not_float(self):
+        a = generation(self.image(), b'1 2 3 1700000000.000000004\n')
+        b = generation(self.image(), b'1 2 3 1700000000.000000005\n')
+        self.assertEqual(b[3] - a[3], 1)
+
+    def test_stat_python_cross_check(self):
+        for raw in (b'9 2 3 1700000000.000000004\n', b'1 9 3 1700000000.000000004\n',
+                    b'1 2 9 1700000000.000000004\n'):
+            with self.subTest(raw=raw), self.assertRaises(RuntimeError):
+                generation(self.image(), raw)
+
+    def test_descriptor_native_stat_no_path(self):
+        raw = b'1 2 3 1700000000.000000004\n'
+        with mock.patch.object(os, 'fstat', return_value=self.image()) as fstat, \
+                mock.patch.object(subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, raw, b'')) as run:
+            self.assertEqual(descriptor_generation(7), (1, 2, 3, 1700000000000000004))
+        self.assertEqual(fstat.call_count, 2)
+        self.assertEqual(run.call_args.args[0], ['/usr/bin/stat', '-f', '%Ud %Ui %Uv %.9FB'])
+        self.assertEqual(run.call_args.kwargs['stdin'], 7)
+
+    def test_descriptor_failure_and_drift_refused(self):
+        raw = b'1 2 3 1700000000.000000004\n'
+        for rc, stderr in ((1, b''), (0, b'warning')):
+            with mock.patch.object(os, 'fstat', return_value=self.image()), \
+                    mock.patch.object(subprocess, 'run', return_value=subprocess.CompletedProcess([], rc, raw, stderr)), \
+                    self.assertRaises(RuntimeError):
+                descriptor_generation(7)
+        with mock.patch.object(os, 'fstat', side_effect=[self.image(), self.image(st_gen=4)]), \
+                mock.patch.object(subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, raw, b'')), \
+                self.assertRaises(RuntimeError):
+            descriptor_generation(7)
 
     def test_remount_device_change_not_mislabeled_stable(self):
         self.assertTrue(same_object((1, 2, 3, 4), (1, 2, 3, 4)))
